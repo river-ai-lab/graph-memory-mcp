@@ -22,18 +22,21 @@ import numpy as np
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 from evalkit import (  # noqa: E402
-    BASE_SYSTEMS,
     Corpus,
     Settings,
+    add_variant_args,
     apply_rerank,
     make_embedder,
     mrr,
     recall_at,
     run_system,
+    systems_from,
     table,
 )
 from generate import build  # noqa: E402
 from run import probe_sets  # noqa: E402
+
+from graph_memory_mcp.graph_memory.hybrid_search import FusionWeights  # noqa: E402
 
 CACHE = Path.home() / ".cache" / "graph-memory-bench"
 
@@ -74,7 +77,9 @@ def main() -> None:
     ap.add_argument("--rerank-strategy", default="rrf")
     ap.add_argument("--rerank-weight", type=float, default=1.0)
     ap.add_argument("--threads", type=int, default=4)
+    add_variant_args(ap)
     a = ap.parse_args()
+    base_systems = systems_from(a.variants)
 
     data = build()
     typo, ident, ident_facts = probe_sets(data["core"]["facts"])
@@ -96,10 +101,8 @@ def main() -> None:
             cached_vectors(enc, [q["q"] for q in queries], "query", tag),
         )
     )
-    systems = list(BASE_SYSTEMS) + (
-        ["embedding+rerank", "auto+rerank"] if a.reranker else []
-    )
-    s = Settings()
+    systems = base_systems + (["embedding+rerank", "auto+rerank"] if a.reranker else [])
+    s = Settings(weights=FusionWeights(cyrillic_scale=a.cyrillic_scale))
     for noise in a.noise:
         n = len(base) + noise
         corpus = Corpus(
@@ -113,7 +116,7 @@ def main() -> None:
             for q in qs:
                 gold = set(q["gold"])
                 ranked = {}
-                for name in BASE_SYSTEMS:
+                for name in base_systems:
                     ranked[name], _ = run_system(
                         name, corpus, qvecs[q["id"]], q["q"], s
                     )
@@ -137,9 +140,7 @@ def main() -> None:
         print(f"\n### noise {noise} ({n} facts)")
         for g in groups:
             print(f"\n{g} (n={len(groups[g])})")
-            print(
-                table(res[g], ("MRR", "R@5"), baseline="embedding@old", ci_metric="MRR")
-            )
+            print(table(res[g], ("MRR", "R@5"), baseline=a.baseline, ci_metric="MRR"))
         if timings:
             print(
                 f"\nrerank latency (top {a.rerank_top_k}): median {np.median(timings):.0f} ms, "

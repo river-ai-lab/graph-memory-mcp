@@ -75,24 +75,107 @@ fusion adds a further small but significant gain on top.
 
 `auto` never loses to the old default here; ident/typo stay at 1.0.
 
-### Russian / cross-lingual probe (`ru_eval.py`, MRR)
+### Russian / cross-lingual probe (`ru_eval.py`, MRR) and word forms
 
-30 handwritten facts in the agent style (Russian, plus 4 English for cross-lingual
-queries; includes old/new pairs for recency) + 600 templated distractors; 42 queries.
+132 queries over 1 000+ facts: 30 handwritten facts (Russian, 4 English, recency
+pairs) and 600 templated distractors, plus 36 gold facts that each have a
+same-topic sibling fact (`ru_para_data.py`): `ru_morph` (36 queries, other word
+forms), `ru_syn` (36, synonyms), `ru_rare` (12, invented rare names in another
+case), `ru_latin` (6, Russian question around a Latin tool name), and the
+earlier `ru_para` (16), `ru_typo` (6), `ru_ident` (6), `ru_recency` (6),
+`cross` (8). multilingual-e5-base, final defaults.
 
-| group | n | embedding@old | embedding | hybrid@old | auto |
-|---|---|---|---|---|---|
-| all | 42 | 0.668 | 0.842 | 0.725 | 0.813 (+0.145 [+0.059, +0.240]* vs old) |
-| ru_para | 16 | 0.569 | 0.835 | 0.672 | 0.758 |
-| ru_typo | 6 | 0.774 | 1.000 | 1.000 | 1.000 |
-| ru_ident | 6 | 1.000 | 1.000 | 1.000 | 1.000 |
-| ru_recency | 6 | 1.000 | 1.000 | 0.917 | 1.000 |
-| cross (RU↔EN) | 8 | 0.292 | 0.503 | 0.275 | 0.503 |
+| group | n | embedding@old | embedding | hybrid | **auto (default)** | auto, Cyrillic scale 1 |
+|---|---|---|---|---|---|---|
+| all | 132 | 0.645 | 0.886 | 0.843 | **0.890** (+0.004 [0.000, +0.011] vs embedding) | 0.841 (−0.045 [−0.077, −0.017]*) |
+| ru_morph | 36 | 0.762 | 0.976 | 0.902 | 0.976 | 0.950 |
+| ru_syn | 36 | 0.479 | 0.836 | 0.787 | 0.836 | 0.716 |
+| ru_para | 16 | 0.537 | 0.804 | 0.738 | 0.804 | 0.728 |
+| ru_rare | 12 | 0.771 | 1.000 | 0.944 | 1.000 | 1.000 |
+| ru_latin | 6 | 0.625 | 0.917 | 1.000 | 1.000 | 1.000 |
+| ru_typo / ru_ident / ru_recency | 6 each | 0.778 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 |
+| cross (RU↔EN) | 8 | 0.278 | 0.419 | 0.419 | 0.419 | 0.419 |
 
-Known gap: on Russian paraphrases `auto` is below pure `embedding` (0.758 vs
-0.835, CI includes 0): BM25 has no Russian morphology, so repeated names in
-distractors win lexical votes. Snowball stemming and coverage-scaled BM25
-weights were tried and rejected (worse on LongMemEval and S1).
+### Word forms: stemming and lemmatization for keyword search
+
+Every word is indexed raw and as a `~stem` term (queries likewise), so an
+exact form still outranks a stem-only match. Variants (`evalkit.VARIANTS`):
+`snowball` (Snowball ru+en via PyStemmer), `lemma+en` (pymorphy3 lemma for
+Cyrillic words, Snowball English for Latin), `lemma` (Cyrillic only),
+`.fz` (fuzzy also expands stems), `.only` (replace words by stems, no raw term:
+the classic approach), `.w5` (stem terms at half weight).
+
+**1. The keyword retriever alone gets much better** (Russian set, MRR, paired CI
+vs the raw index):
+
+| retriever | all (132) | ru_morph | ru_rare | ru_syn |
+|---|---|---|---|---|
+| bm25 raw | 0.487 | 0.530 | 0.431 | 0.313 |
+| bm25 + snowball | 0.631 (+0.144 [+0.094, +0.199]*) | 0.779 (+0.249*) | 0.771 (+0.340*) | 0.366 (+0.052*) |
+| bm25 + lemma+en | 0.655 (+0.168 [+0.116, +0.227]*) | 0.819 (+0.289*) | 0.896 (+0.465*) | 0.426 (+0.113*) |
+| bm25 + snowball, replace (`.only`) | 0.626 (+0.139*) | 0.783 | 0.875 | 0.369 |
+| fuzzy raw (trigram) | 0.679 | 0.819 | 0.854 | 0.459 |
+| fuzzy + snowball | 0.690 (+0.012 [−0.001, +0.028]) | 0.838 | 0.917 | 0.462 |
+| fuzzy + snowball + stem expansion (`.fz`) | 0.710 (+0.031 [+0.013, +0.052]*) | 0.861 (+0.042*) | 0.917 | 0.502 (+0.043*) |
+| fuzzy + lemma+en `.fz` | 0.706 (+0.027*) | 0.856 | 0.958 | 0.487 |
+
+English: LongMemEval held-out bm25 0.887 → 0.899 NDCG@10 with Snowball
+(+0.012 [0.000, +0.026]); `fuzzy~snowball.fz` 0.900 → 0.901 (n.s.). S1 bm25/fuzzy
+unchanged at noise 0/10k (MRR 0.875); typo probes unchanged (fuzzy 1.0, bm25 0.387).
+Lemma beats Snowball on bm25 by about +0.02 MRR (CI not computed for that pair)
+and clearly on rare names, but it needs 16 MB of dictionaries, gives odd lemmas for
+unknown words (`деплой` → `деплый`) and is ~800× slower per uncached word (159 µs vs 0.2 µs).
+
+**2. Inside the default `auto` fusion the effect is about zero.** `auto` with
+Snowball or lemma stays within ±0.005 of raw `auto` on every set
+(Russian all 0.890 vs 0.890 at Cyrillic scale 0; at scale 1 `snowball.fz` 0.850
+vs 0.841, +0.009 n.s.; e5-small +0.012 [+0.001, +0.026]* only at scale 1;
+LongMemEval held-out 0.964 → 0.962 [−0.013, +0.006]; tune set 0.964 → 0.959;
+S1 unchanged, agent probe at 10k 0.906 → 0.938 n.s.). The replace-style `.only`
+variant is worse: Russian −0.025 [−0.059, +0.004] / −0.029 [−0.062, −0.002]* (lemma),
+LongMemEval −0.005 [−0.015, +0.005]. Hence the defaults: stemming on for the
+explicit `bm25`/`fuzzy`/`exact` modes (`SEARCH_LEXICAL_NORMALIZER=snowball`), off
+for the lists fused inside `auto`/`hybrid` (`SEARCH_FUSION_NORMALIZER=none`).
+
+**Why the earlier stemming attempt did not help.** That attempt replaced words
+by stems (no raw term) in the fused BM25 list; its scratch code was not kept, so
+I re-ran that variant (`.only`, measured at Cyrillic scale 1 on the earlier
+114-query set): it reproduces the direction (−0.03 on Russian, ≈ −0.005 on
+LongMemEval). Replacing
+words by stems conflates unrelated words and removes the "exact form wins"
+signal, and, more importantly, the keyword list was never failing for recall in
+fusion. Its problem is dilution: RRF scores by rank only, so any keyword hit
+at rank 1 adds the same boost whether it matched a rare name or a common service
+word; with the repeated names/words of the Russian distractors that pushes
+non-gold neighbours above a gold document the embedding already ranked 1-3.
+Morphology repairs the keyword list on its own (table above) but cannot repair
+that, and e5 already handles Russian word forms.
+
+**3. Lower keyword weight for Cyrillic queries.** Sweep on the Russian set
+(MRR, all 132 queries, vs embedding): scale 0: +0.004 [0.000, +0.011]; 0.5:
+−0.023 [−0.050, −0.002]*; 1: −0.045 [−0.077, −0.017]* (e5-small, 126 queries, earlier script
+revision: 0 / −0.018 / −0.020, CIs include 0). Zeroing the weight for every Cyrillic query would also remove
+the gain of keyword search on a rare Latin tool name inside a Russian question
+(`ru_latin` 0.917 → 1.000, n=6), so the scale applies only to Cyrillic queries
+without a Latin word; identifier and mixed-script queries keep the full weights.
+Default `SEARCH_FUSION_CYRILLIC_SCALE=0`: pure Russian questions use embeddings
+only (and skip building the lexical index). English results are unaffected.
+
+**4. Cost.** 10 000 Russian facts, one core: raw index build 154 ms, Snowball 269 ms
+(+75%, +30 MB for the extra terms), lemma+en 253 ms plus ~55 ms to load the
+dictionaries (+60 MB RSS); `.fz` build time is within the run-to-run noise of Snowball (190–270 ms). Search latency per
+query stays at 0.0–0.2 ms for BM25 and 2–4 ms for fuzzy. Dependencies: PyStemmer
+wheel 0.75 MB (core dependency); pymorphy3 + pymorphy3-dicts-ru + dawg2-python
+about 8.5 MB wheels / 16 MB installed (optional `lemma` extra). Because `auto`
+does not stem by default, the default path pays none of this.
+
+**5. e5 prompt prefixes.** The code default stays empty (documented setting).
+A code default would silently change the query side of stores whose passages
+were embedded without a prefix (vectors carry no record of it), and the
+benchmarks show no gain from prefixes: Russian set embedding MRR prefixed/prefixed
+0.884, plain/plain 0.892, query prefixed over plain stored 0.904, query plain
+over prefixed stored 0.875; LongMemEval first 20 questions NDCG@10 0.914 prefixed,
+0.943 plain, 0.925 / 0.924 mixed (n=20, noisy).
 
 ### Reranker (optional, off by default)
 

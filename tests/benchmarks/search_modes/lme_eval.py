@@ -42,17 +42,20 @@ import numpy as np
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 from evalkit import (  # noqa: E402
-    BASE_SYSTEMS,
     Corpus,
     Settings,
+    add_variant_args,
     apply_rerank,
     hit_at,
     make_embedder,
     mrr,
     ndcg_at,
     run_system,
+    systems_from,
     table,
 )
+
+from graph_memory_mcp.graph_memory.hybrid_search import FusionWeights  # noqa: E402
 
 CACHE = Path.home() / ".cache" / "graph-memory-bench"
 _DATE = re.compile(r"(\d+)/(\d+)/(\d+)\D+(\d+):(\d+)")
@@ -96,7 +99,9 @@ def main() -> None:
     ap.add_argument("--rerank-weight", type=float, default=1.0)
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--out", default=None, help="write per-question JSON here")
+    add_variant_args(ap)
     a = ap.parse_args()
+    base_systems = systems_from(a.variants)
 
     data = json.loads(Path(a.data).read_text())
     questions = sample(data, a.per_type, a.seed)
@@ -129,9 +134,9 @@ def main() -> None:
         np.save(df, D.astype(np.float16))
     assert len(D) == len(turns)
 
-    s = Settings()
+    s = Settings(weights=FusionWeights(cyrillic_scale=a.cyrillic_scale))
     rerank_on = [x for x in a.rerank_on.split(",") if x] if a.reranker else []
-    systems = list(BASE_SYSTEMS) + [f"{x}+rerank" for x in rerank_on]
+    systems = base_systems + [f"{x}+rerank" for x in rerank_on]
     metrics = ("NDCG@10", "R@1", "R@5", "MRR")
     res = {n: {m: [] for m in metrics} for n in systems}
     by_type = {n: collections.defaultdict(list) for n in systems}
@@ -160,7 +165,7 @@ def main() -> None:
         gold = set(x["answer_session_ids"])
         now = _ms(x["question_date"])
         ranked = {}
-        for name in BASE_SYSTEMS:
+        for name in base_systems:
             ranked[name], route = run_system(name, corpus, Q[qi], x["question"], s, now)
             if name == "auto":
                 routes[route] += 1
@@ -196,7 +201,7 @@ def main() -> None:
     print(
         f"model {a.model} ({a.embedder}, max_len {a.max_len}); auto routes {dict(routes)}"
     )
-    print(table(res, metrics, baseline="embedding@old", ci_metric="NDCG@10"))
+    print(table(res, metrics, baseline=a.baseline, ci_metric="NDCG@10"))
     print()
     print(table(res, metrics, baseline="embedding", ci_metric="NDCG@10"))
     types = sorted({x["question_type"] for x in questions})

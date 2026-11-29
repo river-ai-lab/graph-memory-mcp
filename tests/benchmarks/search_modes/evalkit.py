@@ -39,8 +39,35 @@ from graph_memory_mcp.graph_memory.hybrid_search import (
 )
 from graph_memory_mcp.graph_memory.lexical_search import LexicalIndex
 from graph_memory_mcp.graph_memory.search_rank import rerank_results
+from graph_memory_mcp.graph_memory.text_normalize import make_normalizer
 
 BASE_SYSTEMS = ("embedding@old", "embedding", "hybrid@old", "hybrid", "auto")
+
+
+def add_variant_args(ap) -> None:
+    ap.add_argument(
+        "--variants",
+        default="",
+        help="extra systems, comma separated, e.g. auto~snowball,hybrid~lemma+en "
+        f"(index variants: {', '.join(repr(v) for v in VARIANTS if v)})",
+    )
+    ap.add_argument("--baseline", default="embedding@old", help="CI reference system")
+    ap.add_argument(
+        "--cyrillic-scale",
+        type=float,
+        default=FusionWeights().cyrillic_scale,
+        help="multiply bm25/fuzzy auto weights for Cyrillic queries without a "
+        "Latin word (default = SEARCH_FUSION_CYRILLIC_SCALE default)",
+    )
+
+
+def systems_from(variants: str) -> List[str]:
+    extra = [v.strip() for v in variants.split(",") if v.strip()]
+    for v in extra:
+        _, _, variant = v.partition("~")
+        if variant not in VARIANTS:
+            raise SystemExit(f"unknown variant {v!r}")
+    return list(BASE_SYSTEMS) + extra
 
 
 @dataclass
@@ -62,6 +89,24 @@ class Settings:
         return max(self.limit * 5, self.limit)
 
 
+# Lexical-index variants: ``auto~<name>`` / ``hybrid~<name>`` run on the index
+# built with that normalizer (see text_normalize). ``""`` is the raw index.
+VARIANTS: Dict[str, Dict] = {
+    "": {},
+    "snowball": {"kind": "snowball"},
+    "snowball-ru": {"kind": "snowball-ru"},
+    "lemma": {"kind": "lemma"},
+    "lemma+en": {"kind": "lemma+en"},
+    "snowball.w5": {"kind": "snowball", "stem_weight": 0.5},
+    "snowball.fz": {"kind": "snowball", "fuzzy_stems": True},
+    "snowball.rawvocab": {"kind": "snowball", "stem_vocab": False},
+    "lemma+en.w5": {"kind": "lemma+en", "stem_weight": 0.5},
+    "lemma+en.fz": {"kind": "lemma+en", "fuzzy_stems": True},
+    "snowball.only": {"kind": "snowball", "keep_raw": False},
+    "lemma+en.only": {"kind": "lemma+en", "keep_raw": False},
+}
+
+
 @dataclass
 class Corpus:
     """One searchable store: ids, texts, unit vectors, optional created_at (ms)."""
@@ -71,15 +116,26 @@ class Corpus:
     vectors: np.ndarray
     created_at: Optional[List[int]] = None
     index: LexicalIndex = field(init=False)
+    build_ms: Dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.index = LexicalIndex.build(
-            [
-                [i, "Fact", t, None, None, "{}", 0.0]
-                for i, t in zip(self.ids, self.texts)
-            ]
-        )
+        self._rows = [
+            [i, "Fact", t, None, None, "{}", 0.0] for i, t in zip(self.ids, self.texts)
+        ]
+        self._indexes: Dict[str, LexicalIndex] = {}
+        self.index = self.index_for("")
         self._pos = {i: n for n, i in enumerate(self.ids)}
+
+    def index_for(self, variant: str) -> LexicalIndex:
+        if variant not in self._indexes:
+            kw = dict(VARIANTS[variant])
+            norm = make_normalizer(kw.pop("kind", None), **kw) if kw else None
+            if variant and norm is None:
+                raise RuntimeError(f"normalizer {variant!r} unavailable")
+            t = time.perf_counter()
+            self._indexes[variant] = LexicalIndex.build(self._rows, norm)
+            self.build_ms[variant] = (time.perf_counter() - t) * 1000
+        return self._indexes[variant]
 
     def text(self, node_id: str) -> str:
         return self.texts[self._pos[node_id]]
@@ -117,8 +173,11 @@ def _dense(
     )
 
 
-def _lex(corpus: Corpus, query: str, mode: str, limit: int) -> List[str]:
-    return [row[0] for row, _ in corpus.index.search(query, mode, limit)]
+def _lex(
+    corpus: Corpus, query: str, mode: str, limit: int, variant: str = ""
+) -> List[str]:
+    index = corpus.index_for(variant)
+    return [row[0] for row, _ in index.search(query, mode, limit)]
 
 
 def run_system(
@@ -132,6 +191,10 @@ def run_system(
     """Ranked node ids for one base system, plus the auto route (or '')."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     cand = s.candidate_limit
+    name, _, variant = name.partition("~")
+    if name in ("bm25", "fuzzy"):  # lexical retriever alone (diagnostic)
+        lq = lexical_query(query, drop_stopwords=s.drop_stopwords)
+        return _lex(corpus, lq, name, cand, variant), ""
     if name == "embedding@old":
         rows = _dense(corpus, qvec, query, s, s.old_recency_weight, now_ms)
         return [r["node_id"] for r in rows], ""
@@ -154,7 +217,7 @@ def run_system(
     lists: Dict[str, List[str]] = {"embedding": dense}
 
     def add(mode: str, q: str) -> None:
-        lists[mode] = _lex(corpus, q, mode, lex_cap)
+        lists[mode] = _lex(corpus, q, mode, lex_cap, variant)
 
     if name == "hybrid":
         weights = s.weights.for_modes(("embedding", "bm25"))
@@ -162,7 +225,10 @@ def run_system(
         route = ""
     elif name == "auto":
         plan = plan_auto(
-            query, corpus.index.df, s.weights, drop_stopwords=s.drop_stopwords
+            query,
+            corpus.index_for(variant).vocab,
+            s.weights,
+            drop_stopwords=s.drop_stopwords,
         )
         weights, route = plan.weights, plan.kind
         for mode in plan.modes:

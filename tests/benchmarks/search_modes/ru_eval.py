@@ -13,7 +13,14 @@ template distractors on the same topics. Query groups:
 * ``cross`` — Russian query to an English fact and English query to a Russian
   fact.
 
-Small by design (n per group 6-16): read deltas together with the CIs.
+* ``ru_morph`` / ``ru_syn`` — 36 + 36 more paraphrase queries over facts that
+  each have a same-topic sibling fact (see ``ru_para_data.py``).
+
+* ``ru_rare`` — 12 queries naming an invented rare proper name in another case.
+
+* ``ru_latin`` — 6 Russian questions around one rare Latin tool name.
+
+Small by design (n per group 6-36): read deltas together with the CIs.
 
   uv run python tests/benchmarks/search_modes/ru_eval.py
 """
@@ -29,17 +36,20 @@ from pathlib import Path
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 from evalkit import (  # noqa: E402
-    BASE_SYSTEMS,
     Corpus,
     Settings,
+    add_variant_args,
     apply_rerank,
     make_embedder,
     mrr,
     recall_at,
     run_system,
+    systems_from,
     table,
 )
 from s1_eval import cached_vectors  # noqa: E402
+
+from graph_memory_mcp.graph_memory.hybrid_search import FusionWeights  # noqa: E402
 
 DAY = 86_400_000
 
@@ -190,6 +200,27 @@ TEMPLATES = [
 ]
 
 
+def para_facts_and_queries() -> tuple:
+    """Gold + sibling facts and the morph/synonym queries from ``ru_para_data``."""
+    from ru_para_data import MIXED, PARA, RARE
+
+    facts, queries = {}, []
+    for i, (gold, sibling, query) in enumerate(RARE, start=1):
+        facts[f"n{i:02d}"] = (gold, 20)
+        facts[f"m{i:02d}"] = (sibling, 20)
+        queries.append(("ru_rare", query, [f"n{i:02d}"]))
+    for i, (gold, sibling, query) in enumerate(MIXED, start=1):
+        facts[f"x{i:02d}"] = (gold, 20)
+        facts[f"y{i:02d}"] = (sibling, 20)
+        queries.append(("ru_latin", query, [f"x{i:02d}"]))
+    for i, (gold, sibling, morph, syn) in enumerate(PARA, start=1):
+        facts[f"p{i:02d}"] = (gold, 20)
+        facts[f"q{i:02d}"] = (sibling, 20)
+        queries.append(("ru_morph", morph, [f"p{i:02d}"]))
+        queries.append(("ru_syn", syn, [f"p{i:02d}"]))
+    return facts, queries
+
+
 def distractors(count: int, seed: int = 11) -> list:
     rng = random.Random(seed)
     out, seen = [], set()
@@ -212,10 +243,16 @@ def main() -> None:
     ap.add_argument("--rerank-strategy", default="rrf")
     ap.add_argument("--rerank-weight", type=float, default=1.0)
     ap.add_argument("--threads", type=int, default=4)
+    add_variant_args(ap)
     a = ap.parse_args()
+    base_systems = systems_from(a.variants)
 
     now = int(time.time() * 1000)
-    facts = [(k, t, age) for k, (t, age) in FACTS.items()] + distractors(a.distractors)
+    pf, pq = para_facts_and_queries()
+    QUERIES.extend(pq)
+    facts = [(k, t, age) for k, (t, age) in {**FACTS, **pf}.items()] + distractors(
+        a.distractors
+    )
     enc = make_embedder(a.model, "query: ", "passage: ", a.embedder, 128)
     tag = f"{a.model}|{a.embedder}"
     vecs = cached_vectors(enc, [t for _, t, _ in facts], "passage", tag)
@@ -226,16 +263,14 @@ def main() -> None:
         vectors=vecs,
         created_at=[now - age * DAY for _, _, age in facts],
     )
-    systems = list(BASE_SYSTEMS) + (
-        ["embedding+rerank", "auto+rerank"] if a.reranker else []
-    )
+    systems = base_systems + (["embedding+rerank", "auto+rerank"] if a.reranker else [])
     groups = sorted({g for g, _, _ in QUERIES})
     res = {g: {n: {"MRR": [], "R@1": []} for n in systems} for g in ["all", *groups]}
-    s = Settings()
+    s = Settings(weights=FusionWeights(cyrillic_scale=a.cyrillic_scale))
     timings: list = []
     for (g, q, gold), qv in zip(QUERIES, qvecs):
         ranked = {}
-        for name in BASE_SYSTEMS:
+        for name in base_systems:
             ranked[name], _ = run_system(name, corpus, qv, q, s, now)
         if a.reranker:
             for b in ("embedding", "auto"):
@@ -258,7 +293,7 @@ def main() -> None:
     print(f"Russian / cross-lingual probe: {len(QUERIES)} queries, {len(facts)} facts")
     for g in ["all", *groups]:
         print(f"\n{g} (n={len(res[g]['embedding']['MRR'])})")
-        print(table(res[g], ("MRR", "R@1"), baseline="embedding@old", ci_metric="MRR"))
+        print(table(res[g], ("MRR", "R@1"), baseline=a.baseline, ci_metric="MRR"))
     if timings:
         import numpy as np
 
