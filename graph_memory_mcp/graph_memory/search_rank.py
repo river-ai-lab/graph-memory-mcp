@@ -101,10 +101,12 @@ def rerank_results(
         updated["recency"] = round(recency, 4)
         updated["score"] = round(score, 6)
         ranked.append(updated)
+    # Recency breaks ties even when its weight is 0.
     ranked.sort(
         key=lambda row: (
             -row["score"],
             -row.get("similarity", 0),
+            -row["recency"],
             row.get("node_id", ""),
         )
     )

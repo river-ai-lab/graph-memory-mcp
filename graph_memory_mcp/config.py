@@ -157,18 +157,66 @@ class MCPServerConfig(BaseSettings):
         description="Hybrid rank weight for identifier matches; 0 disables",
     )
     search_recency_weight: float = Field(
-        default=0.10,
+        default=0.0,
         validation_alias="SEARCH_RECENCY_WEIGHT",
-        description="Hybrid rank weight for created_at recency; 0 disables",
+        description=(
+            "Rank weight for created_at recency on every query; 0 (default) "
+            "uses recency only as a tie-breaker"
+        ),
+    )
+    search_recency_intent_weight: float = Field(
+        default=0.10,
+        validation_alias="SEARCH_RECENCY_INTENT_WEIGHT",
+        description=(
+            "Recency weight for 'latest / current / now' style queries "
+            "(English and Russian); 0 disables"
+        ),
     )
     search_recency_half_life_days: float = Field(
         default=14.0,
         validation_alias="SEARCH_RECENCY_HALF_LIFE_DAYS",
     )
     default_search_mode: str = Field(
-        default="embedding",
+        default="auto",
         validation_alias="SEARCH_MODE",
-        description="Default search_mode: embedding | exact | fuzzy | bm25 | hybrid",
+        description=(
+            "Default search_mode: auto | embedding | exact | fuzzy | bm25 | hybrid"
+        ),
+    )
+    search_bm25_stopwords: bool = Field(
+        default=True,
+        validation_alias="SEARCH_BM25_STOPWORDS",
+        description="Drop English/Russian stopwords from bm25/fuzzy queries",
+    )
+    search_fusion_bm25_weight: float = Field(
+        default=0.3,
+        validation_alias="SEARCH_FUSION_BM25_WEIGHT",
+        description="RRF weight of the BM25 list in auto/hybrid (embedding = 1.0)",
+    )
+    search_fusion_fuzzy_weight: float = Field(
+        default=0.3,
+        validation_alias="SEARCH_FUSION_FUZZY_WEIGHT",
+        description="RRF weight of the fuzzy list in auto/hybrid",
+    )
+    search_fusion_exact_weight: float = Field(
+        default=1.0,
+        validation_alias="SEARCH_FUSION_EXACT_WEIGHT",
+        description="RRF weight of the exact list in auto/hybrid",
+    )
+    search_fusion_identifier_bm25_weight: float = Field(
+        default=1.0,
+        validation_alias="SEARCH_FUSION_IDENTIFIER_BM25_WEIGHT",
+        description="RRF weight of BM25 when auto routes an identifier query",
+    )
+    search_fusion_rrf_k: int = Field(
+        default=60,
+        validation_alias="SEARCH_FUSION_RRF_K",
+        description="RRF k for auto/hybrid fusion",
+    )
+    search_fusion_lexical_candidates: int = Field(
+        default=30,
+        validation_alias="SEARCH_FUSION_LEXICAL_CANDIDATES",
+        description="Max hits each lexical list contributes to auto/hybrid fusion",
     )
     search_reranker_enabled: bool = Field(
         default=False,
@@ -184,10 +232,23 @@ class MCPServerConfig(BaseSettings):
         validation_alias="SEARCH_RERANK_TOP_K",
         description="How many top results the cross-encoder reorders",
     )
+    search_reranker_onnx_file: str = Field(
+        default="onnx/model.onnx",
+        validation_alias="SEARCH_RERANKER_ONNX_FILE",
+        description=(
+            "ONNX file inside SEARCH_RERANKER_MODEL (for example "
+            "onnx/model_int8.onnx); an external *.onnx_data file is fetched too"
+        ),
+    )
     search_rerank_strategy: str = Field(
-        default="gated",
+        default="rrf",
         validation_alias="SEARCH_RERANK_STRATEGY",
-        description="When reranking: gated (default) | replace | rrf | protect",
+        description="When reranking: rrf (default) | gated | replace | protect",
+    )
+    search_rerank_weight: float = Field(
+        default=1.0,
+        validation_alias="SEARCH_RERANK_WEIGHT",
+        description="RRF weight of the cross-encoder order (first stage = 1.0)",
     )
     search_rerank_rrf_k: int = Field(
         default=60,
@@ -204,10 +265,14 @@ class MCPServerConfig(BaseSettings):
         validation_alias="SEARCH_RERANK_SKIP_SIM_GAP",
         description="Skip CE when embedding top-1 minus top-2 similarity >= this; 0 off",
     )
-    search_rerank_gate_margin: float = Field(
-        default=2.0,
+    search_rerank_gate_margin: float | None = Field(
+        default=None,
         validation_alias="SEARCH_RERANK_GATE_MARGIN",
-        description="Min CE top-1 vs top-2 logit gap to apply CE order (gated)",
+        description=(
+            "gated: min CE top-1 vs top-2 logit gap to apply CE order. Empty uses "
+            "the model's known margin (2.0 for ms-marco MiniLM); unknown models "
+            "fall back to rrf"
+        ),
     )
     # Time-aware recall: score ×= (1-w) + w * 0.5^(age_days/half_life) and
     # ×= (1-w) + w * usage. Weights 0 disable the corresponding factor.

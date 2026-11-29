@@ -4,9 +4,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+- Search: new default `SEARCH_MODE=auto` routes each query (identifier/quoted, unknown word, ordinary) and fuses embedding with exact/BM25/fuzzy lists by weighted RRF (`SEARCH_FUSION_*`, BM25 weight 0.3, lexical lists capped at 30). `search_mode=embedding` keeps the previous vector-only behaviour. Responses in `auto` include `route`.
+- Search: BM25/fuzzy queries drop English and Russian stopwords (`SEARCH_BM25_STOPWORDS=true`). `hybrid` now uses the same weights instead of equal-weight RRF.
+- Search: recency no longer shifts every query (`SEARCH_RECENCY_WEIGHT` default 0, was 0.10; newer facts still win ties); "latest / current / now" queries in English or Russian use `SEARCH_RECENCY_INTENT_WEIGHT` (0.10).
+- Search: rerank default strategy is `rrf` (cross-encoder order fused with the first-stage order, `SEARCH_RERANK_WEIGHT`); the `gated` margin is model-specific (`SEARCH_RERANK_GATE_MARGIN` unset = 2.0 for ms-marco MiniLM, otherwise falls back to `rrf`). `SEARCH_RERANKER_ONNX_FILE` selects the ONNX file and fetches external `*.onnx_data`, so multilingual models such as `onnx-community/bge-reranker-v2-m3-ONNX` load. Reranker stays off by default.
+- Benchmarks: offline LongMemEval-S retrieval, Scenario 1 and Russian probes with paired bootstrap CIs (`tests/benchmarks/search_modes/{lme,s1,ru}_eval.py`).
 - Search: `SEARCH_RERANK_TOP_K` default 10 (was 30) and no longer grows with `limit`; only affects searches with rerank enabled.
 - Search: rerank options `SEARCH_RERANKER_THREADS` and `SEARCH_RERANK_SKIP_SIM_GAP` (off by default).
-- Search: optional ONNX cross-encoder rerank strategies (`gated` default when enabled, also `replace` / `rrf` / `protect`). Reranker remains off by default; `SEARCH_MODE` default stays `embedding`. See `tests/benchmarks/search_modes/REPORT.md`.
+- Search: optional ONNX cross-encoder rerank strategies (`gated` default when enabled, also `replace` / `rrf` / `protect`). Reranker remains off by default. See `tests/benchmarks/search_modes/REPORT.md`.
 
 ## [0.2.2] - 2026-10-28
 

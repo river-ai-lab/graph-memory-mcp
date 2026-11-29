@@ -88,14 +88,28 @@ def test_search_modes_on_store(memory_backend):
         r = create_node(db, cfg, text=t, owner_id=owner, auto_link=False)
         ids[t] = r["node"]["node_id"]
     try:
-        legacy = search(db, cfg, query="coffee preferences", owner_id=owner)
+        default = search(
+            db, cfg, query="which coffee does alice prefer", owner_id=owner
+        )
+        assert default["route"] == "typo"  # "prefer" is not in the vocabulary
+        assert default["results"][0]["node_id"] == ids[texts[3]]
+        default = search(db, cfg, query="alice coffee", owner_id=owner)
+        assert default["route"] == "natural"
+        assert default["results"][0]["node_id"] == ids[texts[3]]
         explicit = search(
             db, cfg, query="coffee preferences", owner_id=owner, search_mode="embedding"
         )
-        assert [x["node_id"] for x in legacy["results"]] == [
-            x["node_id"] for x in explicit["results"]
-        ]
-        assert legacy["results"][0]["node_id"] == ids[texts[3]]
+        assert "route" not in explicit
+        assert explicit["results"][0]["node_id"] == ids[texts[3]]
+
+        r = search(db, cfg, query="what failed on gpu-7", owner_id=owner)
+        assert r["route"] == "identifier"
+        assert r["results"][0]["node_id"] == ids[texts[0]]
+        assert "exact" in r["results"][0]["match"]
+
+        r = search(db, cfg, query="kubernetis autoscaller limits", owner_id=owner)
+        assert r["route"] == "typo"
+        assert r["results"][0]["node_id"] == ids[texts[2]]
 
         r = search(
             db, cfg, query="RUN_20250301T101500Z", owner_id=owner, search_mode="exact"
@@ -165,7 +179,7 @@ def test_rerank_strategies_without_model():
         rerank,
     )
 
-    assert normalize_rerank_strategy(None) == "gated"
+    assert normalize_rerank_strategy(None) == "rrf"
     assert normalize_rerank_strategy("replace") == "replace"
     with pytest.raises(ValueError):
         normalize_rerank_strategy("magic")
@@ -223,8 +237,9 @@ def test_rerank_strategy_config_default():
 
     cfg = MCPServerConfig()
     assert cfg.search_reranker_enabled is False
-    assert cfg.search_rerank_strategy == "gated"
-    assert cfg.default_search_mode == "embedding"
+    assert cfg.search_rerank_strategy == "rrf"
+    assert cfg.search_rerank_gate_margin is None
+    assert cfg.default_search_mode == "auto"
 
 
 @pytest.mark.nodb
@@ -267,8 +282,100 @@ def test_rerank_top10_keeps_tail_with_large_limit():
 
     rows = [{"node_id": f"n{i:02d}", "text": f"t{i}"} for i in range(25)]
     scores = [float(i) for i in range(10)]  # CE prefers the 10th head item
-    out = rerank("q", rows, model_name=None, top_k=10, strategy="gated", scores=scores)
+    out = rerank("q", rows, model_name=None, top_k=10, strategy="rrf", scores=scores)
     assert len(out) == 25
     assert sorted(r["node_id"] for r in out[:10]) == [f"n{i:02d}" for i in range(10)]
     assert [r["node_id"] for r in out[10:]] == [f"n{i:02d}" for i in range(10, 25)]
     assert all("rerank_score" not in r for r in out[10:])
+
+
+@pytest.mark.nodb
+def test_query_routing_and_stopwords():
+    from graph_memory_mcp.graph_memory.hybrid_search import (
+        classify_query,
+        content_terms,
+        exact_query,
+        plan_auto,
+        wants_recency,
+    )
+
+    vocab = {"alice", "prefers", "coffee", "budget", "project", "orion"}
+    assert classify_query("OPS-48200", vocab) == "identifier"
+    assert classify_query('notes about "dark roast"', vocab) == "identifier"
+    assert classify_query("what does alice prefer", vocab) == "typo"
+    assert classify_query("alice coffee", vocab) == "natural"
+    assert exact_query("what happened with OPS-48200 today") == '"OPS-48200"'
+    assert content_terms("What is the budget of the project?") == ["budget", "project"]
+    assert content_terms("что известно про бюджет проекта") == ["бюджет", "проекта"]
+    assert content_terms("what is it") == ["what", "is", "it"]  # all stopwords: keep
+    assert wants_recency("What is the current budget?")
+    assert wants_recency("какая сейчас версия")
+    assert wants_recency("последний релиз")
+    assert not wants_recency("Where was Anton born?")
+
+    plan = plan_auto("alice coffee", vocab)
+    assert plan.weights == {"embedding": 1.0, "bm25": 0.3}
+    assert plan_auto("alise cofee", vocab).modes == ("embedding", "fuzzy")
+    assert set(plan_auto("OPS-48200", vocab).modes) == {"embedding", "exact", "bm25"}
+
+
+@pytest.mark.nodb
+def test_weighted_rrf_keeps_strong_embedding_hit():
+    from graph_memory_mcp.graph_memory.hybrid_search import fused_order, weighted_rrf
+
+    lists = {"embedding": ["a", "b"], "bm25": ["z", "y"]}
+    scores = weighted_rrf(lists, {"embedding": 1.0, "bm25": 0.3}, k=60)
+    assert scores["a"] == pytest.approx(1 / 61)
+    assert scores["z"] == pytest.approx(0.3 / 61)
+    # A lexical-only hit cannot outrank the embedding top hits at weight 0.3.
+    order = [i for i, _ in fused_order(lists, {"embedding": 1.0, "bm25": 0.3})]
+    assert order[:2] == ["a", "b"]
+    equal = [i for i, _ in fused_order(lists, {"embedding": 1.0, "bm25": 1.0})]
+    assert equal[:2] == ["a", "z"]
+    assert weighted_rrf({"x": ["a"]}, {"x": 0.0}) == {}
+    # Ties go to the larger tie-break value (recency), then id.
+    tie = fused_order(
+        {"e": ["a"], "f": ["b"]}, {"e": 1.0, "f": 1.0}, tie_break={"b": 1.0}
+    )
+    assert [i for i, _ in tie] == ["b", "a"]
+
+
+@pytest.mark.nodb
+def test_gate_margin_is_model_specific():
+    from graph_memory_mcp.graph_memory.reranker import (
+        apply_strategy,
+        default_gate_margin,
+    )
+
+    assert default_gate_margin(None) == 2.0
+    assert default_gate_margin("Xenova/ms-marco-MiniLM-L-6-v2") == 2.0
+    assert default_gate_margin("onnx-community/bge-reranker-v2-m3-ONNX") is None
+    head = [{"node_id": n, "text": n} for n in ("a", "b", "c")]
+    scores = [-5.0, 9.0, 1.0]
+    # gated without a calibrated margin behaves as rrf
+    no_margin = apply_strategy("q", head, scores, strategy="gated", gate_margin=None)
+    rrf = apply_strategy("q", head, scores, strategy="rrf")
+    assert [r["node_id"] for r in no_margin] == [r["node_id"] for r in rrf]
+    # a low CE weight keeps the first-stage order
+    light = apply_strategy("q", head, scores, strategy="rrf", ce_weight=0.1)
+    assert [r["node_id"] for r in light][0] == "a"
+
+
+@pytest.mark.nodb
+def test_recency_breaks_ties_without_weight():
+    from graph_memory_mcp.graph_memory.search_rank import rerank_results
+
+    rows = [
+        {"node_id": "old", "text": "x", "similarity": 0.8, "created_at": 0},
+        {"node_id": "new", "text": "x", "similarity": 0.8, "created_at": 10**12},
+    ]
+    out = rerank_results(
+        rows,
+        query="x",
+        now_ms=10**12,
+        lexical_weight=0.0,
+        recency_weight=0.0,
+        half_life_days=14,
+    )
+    assert [r["node_id"] for r in out] == ["new", "old"]
+    assert out[0]["score"] == out[1]["score"]

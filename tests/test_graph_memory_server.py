@@ -1394,6 +1394,9 @@ class _FakeSearchDB(_FakeStoreQueries):
     def get_embedding(self, text: str, kind: str = "passage"):
         return [0.1, 0.2, 0.3]
 
+    def text_rows(self, **_kwargs):
+        return []
+
     def ensure_search_indexes_if_missing(self, **_kwargs):
         return {"vector": {"Fact": True, "Entity": True}, "owner_id_range": {}}
 

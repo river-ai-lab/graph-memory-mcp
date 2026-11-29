@@ -8,19 +8,31 @@ from graph_memory_mcp.config import MCPServerConfig
 from graph_memory_mcp.graph_memory.cache import hash_query
 from graph_memory_mcp.graph_memory.compact_recall import decorate_search_response
 from graph_memory_mcp.graph_memory.database import FalkorDBClient
+from graph_memory_mcp.graph_memory.hybrid_search import (
+    FusionWeights,
+    SearchPlan,
+    exact_query,
+    fused_order,
+    lexical_query,
+    plan_auto,
+    wants_recency,
+)
 from graph_memory_mcp.graph_memory.lexical_search import (
     LEXICAL_MODES,
+    LexicalIndex,
     cached_index,
     normalize_hybrid_modes,
     normalize_search_mode,
-    rrf_fuse,
 )
 from graph_memory_mcp.graph_memory.owner_scoped_search import (
     SearchType,
     build_metadata_filter_clauses,
     normalize_search_type,
 )
-from graph_memory_mcp.graph_memory.reranker import normalize_rerank_strategy
+from graph_memory_mcp.graph_memory.reranker import (
+    default_gate_margin,
+    normalize_rerank_strategy,
+)
 from graph_memory_mcp.graph_memory.search_rank import rerank_results
 from graph_memory_mcp.graph_memory.utils import (
     ensure_text,
@@ -227,6 +239,7 @@ def _embedding_results(
     status: Optional[str],
     metadata_filter: Optional[Dict],
     include_ttl: bool,
+    recency_weight: float,
 ) -> Optional[List[Dict]]:
     """Vector search plus the identifier/recency blend. None when no vector."""
     db.ensure_search_indexes_if_missing(owner_id=owner_id)
@@ -257,27 +270,23 @@ def _embedding_results(
         query=query,
         now_ms=int(time.time() * 1000),
         lexical_weight=config.search_lexical_weight,
-        recency_weight=config.search_recency_weight,
+        recency_weight=recency_weight,
         half_life_days=config.search_recency_half_life_days,
     )
 
 
-def _lexical_results(
+def _lexical_indexes(
     db: FalkorDBClient,
     *,
-    query: str,
-    mode: str,
     owner_id: str,
     node_types: List[str],
-    candidate_limit: int,
     include_outdated: bool,
     status: Optional[str],
     metadata_filter: Optional[Dict],
     include_ttl: bool,
-) -> List[Dict]:
-    """exact / fuzzy / bm25 over the owner's filtered rows (see lexical_search)."""
-    assert mode in LEXICAL_MODES
-    results: List[Dict] = []
+) -> List[LexicalIndex]:
+    """Cached lexical index per node type over the owner's filtered rows."""
+    out: List[LexicalIndex] = []
     for node_type in node_types:
         key = (
             owner_id,
@@ -298,7 +307,31 @@ def _lexical_results(
                 include_ttl=include_ttl,
             )
 
-        index = cached_index(db, key, _load)
+        out.append(cached_index(db, key, _load))
+    return out
+
+
+class _Vocab:
+    """Membership test over the vocabularies of several lexical indexes."""
+
+    def __init__(self, indexes: List[LexicalIndex]):
+        self._indexes = indexes
+
+    def __contains__(self, term: object) -> bool:
+        return any(term in index.df for index in self._indexes)
+
+
+def _lexical_results(
+    indexes: List[LexicalIndex],
+    *,
+    query: str,
+    mode: str,
+    candidate_limit: int,
+) -> List[Dict]:
+    """exact / fuzzy / bm25 over prebuilt indexes (see lexical_search)."""
+    assert mode in LEXICAL_MODES
+    results: List[Dict] = []
+    for index in indexes:
         for row, score in index.search(query, mode, candidate_limit):
             item = _rows_to_search_results([row])[0]
             item.pop("similarity", None)
@@ -309,23 +342,52 @@ def _lexical_results(
     return results[:candidate_limit]
 
 
-def _fuse(per_mode: Dict[str, List[Dict]], limit: int) -> List[Dict]:
-    """RRF over the per-mode rankings. Keeps the first-seen row per node."""
-    scores = rrf_fuse([[r["node_id"] for r in rows] for rows in per_mode.values()])
+def _fuse(
+    per_mode: Dict[str, List[Dict]],
+    weights: Dict[str, float],
+    limit: int,
+    k: int,
+) -> List[Dict]:
+    """Weighted RRF over the per-mode rankings. Keeps the first-seen row per node.
+
+    Ties go to the more recent node (``recency`` from the embedding blend).
+    """
     by_id: Dict[str, Dict] = {}
     hits: Dict[str, List[str]] = {}
     for one, rows in per_mode.items():
         for r in rows:
             by_id.setdefault(r["node_id"], dict(r))
             hits.setdefault(r["node_id"], []).append(one)
+    order = fused_order(
+        {m: [r["node_id"] for r in rows] for m, rows in per_mode.items()},
+        weights,
+        k=k,
+        tie_break={i: float(r.get("recency") or 0.0) for i, r in by_id.items()},
+    )
     fused = []
-    for node_id, score in scores.items():
+    for node_id, score in order[:limit]:
         item = by_id[node_id]
         item["score"] = round(score, 6)
         item["match"] = "+".join(hits[node_id])
         fused.append(item)
-    fused.sort(key=lambda r: (-r["score"], r["node_id"]))
-    return fused[:limit]
+    return fused
+
+
+def _no_vector() -> Dict:
+    return error_response(
+        "Embedding service returned no vector; search was not run",
+        code="memory_embedding_error",
+    )
+
+
+def _fusion_weights(config: MCPServerConfig) -> FusionWeights:
+    return FusionWeights(
+        embedding=1.0,
+        bm25=config.search_fusion_bm25_weight,
+        fuzzy=config.search_fusion_fuzzy_weight,
+        exact=config.search_fusion_exact_weight,
+        identifier_bm25=config.search_fusion_identifier_bm25_weight,
+    )
 
 
 @mcp_handler
@@ -349,7 +411,7 @@ def search(
     rerank: Optional[bool] = None,
     rerank_strategy: Optional[str] = None,
 ) -> Dict:
-    """Search nodes. search_mode: embedding (default) | exact | fuzzy | bm25 | hybrid."""
+    """Search nodes. search_mode: auto (default) | embedding | exact | fuzzy | bm25 | hybrid."""
     owner_id = normalize_owner_id(owner_id)
     try:
         resolved_search_type = normalize_search_type(
@@ -367,6 +429,15 @@ def search(
                 rerank_strategy
                 if rerank_strategy is not None
                 else config.search_rerank_strategy
+            )
+            if use_reranker
+            else None
+        )
+        gate_margin = (
+            (
+                config.search_rerank_gate_margin
+                if config.search_rerank_gate_margin is not None
+                else default_gate_margin(config.search_reranker_model)
             )
             if use_reranker
             else None
@@ -392,7 +463,7 @@ def search(
         rerank=use_reranker,
         rerank_strategy=resolved_strategy,
         rerank_rrf_k=config.search_rerank_rrf_k if use_reranker else None,
-        rerank_gate_margin=(config.search_rerank_gate_margin if use_reranker else None),
+        rerank_gate_margin=gate_margin,
     )
 
     def _decorate(payload: Dict) -> Dict:
@@ -436,42 +507,85 @@ def search(
     candidate_limit = min(config.max_search_limit, max(limit * 5, limit))
     if use_reranker:
         candidate_limit = max(candidate_limit, min(config.search_rerank_top_k, 1000))
-    modes = fused_modes if mode == "hybrid" else (mode,)
-    per_mode: Dict[str, List[Dict]] = {}
-    for one in modes:
-        if one == "embedding":
-            ranked = _embedding_results(
-                db,
-                config,
-                query=query,
-                owner_id=owner_id,
-                node_types=node_types,
-                candidate_limit=candidate_limit,
-                similarity_threshold=similarity_threshold,
-                search_type=resolved_search_type,
-                **filters,
+    drop_stop = config.search_bm25_stopwords
+    recency_weight = (
+        config.search_recency_intent_weight
+        if wants_recency(query)
+        else config.search_recency_weight
+    )
+
+    indexes: Optional[List[LexicalIndex]] = None
+
+    def _indexes() -> List[LexicalIndex]:
+        nonlocal indexes
+        if indexes is None:
+            indexes = _lexical_indexes(
+                db, owner_id=owner_id, node_types=node_types, **filters
             )
+        return indexes
+
+    def _embedding() -> Optional[List[Dict]]:
+        return _embedding_results(
+            db,
+            config,
+            query=query,
+            owner_id=owner_id,
+            node_types=node_types,
+            candidate_limit=candidate_limit,
+            similarity_threshold=similarity_threshold,
+            search_type=resolved_search_type,
+            recency_weight=recency_weight,
+            **filters,
+        )
+
+    per_mode: Dict[str, List[Dict]] = {}
+    weights = _fusion_weights(config)
+    plan: Optional[SearchPlan] = None
+    if mode == "auto":
+        # Embedding first: a missing vector is reported before any lexical work.
+        embedded = _embedding()
+        if embedded is None:
+            return _no_vector()
+        per_mode["embedding"] = embedded
+        plan = plan_auto(query, _Vocab(_indexes()), weights, drop_stopwords=drop_stop)
+        modes = plan.modes
+        mode_weights = plan.weights
+    elif mode == "hybrid":
+        modes = fused_modes
+        mode_weights = weights.for_modes(fused_modes)
+    else:
+        modes = (mode,)
+        mode_weights = {mode: 1.0}
+    fusing = len(modes) > 1
+    lexical_limit = (
+        min(candidate_limit, max(1, config.search_fusion_lexical_candidates))
+        if fusing
+        else candidate_limit
+    )
+
+    for one in modes:
+        if one in per_mode:
+            continue
+        if one == "embedding":
+            ranked = _embedding()
             if ranked is None:
-                return error_response(
-                    "Embedding service returned no vector; search was not run",
-                    code="memory_embedding_error",
-                )
+                return _no_vector()
         else:
+            if one == "exact":
+                lex_q = exact_query(query) if fusing else query
+            else:
+                lex_q = lexical_query(query, drop_stopwords=drop_stop)
             ranked = _lexical_results(
-                db,
-                query=query,
-                mode=one,
-                owner_id=owner_id,
-                node_types=node_types,
-                candidate_limit=candidate_limit,
-                **filters,
+                _indexes(), query=lex_q, mode=one, candidate_limit=lexical_limit
             )
         per_mode[one] = ranked
 
-    if mode == "hybrid":
-        results = _fuse(per_mode, candidate_limit)
+    if fusing:
+        results = _fuse(
+            per_mode, mode_weights, candidate_limit, k=config.search_fusion_rrf_k
+        )
     else:
-        results = per_mode[mode]
+        results = per_mode[modes[0]]
 
     if use_reranker and results:
         from graph_memory_mcp.graph_memory.reranker import rerank as ce_rerank
@@ -483,9 +597,11 @@ def search(
             top_k=max(1, config.search_rerank_top_k),
             strategy=resolved_strategy,
             rrf_k=config.search_rerank_rrf_k,
-            gate_margin=config.search_rerank_gate_margin,
+            gate_margin=gate_margin,
             threads=config.search_reranker_threads,
             skip_sim_gap=config.search_rerank_skip_sim_gap,
+            ce_weight=config.search_rerank_weight,
+            onnx_file=config.search_reranker_onnx_file,
         )
     results = results[:limit]
 
@@ -493,11 +609,13 @@ def search(
     entities = [n for n in results if n.get("node_type") == "Entity"]
     contradiction_pairs = _contradiction_pairs(db, owner_id, results)
 
+    extra = {"route": plan.kind} if plan is not None else {}
     final_response = success_response(
         results=results,
         facts=facts,
         entities=entities,
         contradiction_pairs=contradiction_pairs,
+        **extra,
     )
 
     db.cache.set_search(cache_key, final_response)

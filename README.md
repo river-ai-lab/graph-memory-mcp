@@ -276,7 +276,7 @@ With `mcp>=2.3` the Python client is `mcp.client.streamable_http.streamable_http
 ## Features
 
 - **`create_node`** / **`upsert_node`** with deduplication (embeddings-based refusal at threshold 0.92, no LLM call)
-- **`search`** with hybrid ranking (cosine + identifier match + recency), `compact=true` for token-budgeted snippets
+- **`search`** fusing embeddings with BM25 / fuzzy / exact keyword search (per-query routing, weighted RRF), optional cross-encoder rerank, `compact=true` for token-budgeted snippets
 - **`get_brief`** for task warmup (project anchor, recent durable facts, open contradictions, stale count)
 - **`mark_outdated`** / **`CONTRADICTS`** edges / **fact versioning** with optional snapshots
 - **`get_context`** (subgraph walk from a node) / **`get_trace`** (paths between two nodes) / **`recall_context`** (search + expand in one call)
@@ -522,7 +522,7 @@ These features are tested and in active use:
 - Core memory operations (`create_node`, `search`, `mark_outdated`, relations, `get_context`, `get_brief`)
 - Physical per-owner isolation (ArcadeDB databases, FalkorDB graphs)
 - Write-time deduplication (embeddings, threshold 0.92)
-- Vector search with hybrid ranking (cosine + identifier match + recency)
+- Hybrid search: embeddings + BM25 / fuzzy / exact, routed per query and fused with weighted RRF
 - Server profiles (default, `--simple`, `--extended`, `--auth`)
 - TTL facts excluded from default search
 - MCP over Streamable HTTP

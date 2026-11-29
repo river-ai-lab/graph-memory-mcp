@@ -35,7 +35,7 @@ FUZZY_MAX_EXPANSIONS = 8
 RRF_K = 60
 
 LEXICAL_MODES = ("exact", "fuzzy", "bm25")
-SEARCH_MODES = ("embedding", "exact", "fuzzy", "bm25", "hybrid")
+SEARCH_MODES = ("auto", "embedding", "exact", "fuzzy", "bm25", "hybrid")
 DEFAULT_HYBRID_MODES = ("embedding", "bm25")
 
 
@@ -87,6 +87,8 @@ def normalize_search_mode(value: Optional[str]) -> str:
         "phrase": "exact",
         "substring": "exact",
         "typo": "fuzzy",
+        "routed": "auto",
+        "smart": "auto",
     }
     mode = aliases.get(mode, mode)
     if mode not in SEARCH_MODES:
@@ -102,8 +104,8 @@ def normalize_hybrid_modes(values: Optional[Sequence[str]]) -> Tuple[str, ...]:
     out: List[str] = []
     for value in values:
         mode = normalize_search_mode(value)
-        if mode == "hybrid":
-            raise ValueError("hybrid_modes cannot contain 'hybrid'")
+        if mode in ("hybrid", "auto"):
+            raise ValueError(f"hybrid_modes cannot contain {mode!r}")
         if mode not in out:
             out.append(mode)
     return tuple(out)

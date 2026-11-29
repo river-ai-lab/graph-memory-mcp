@@ -469,14 +469,18 @@ class GraphMemoryMCP(BaseGraphMemoryMCP):
             title="Search",
             annotations=READ_ONLY,
             description=(
-                "Semantic search using embedding similarity (cosine distance). "
+                "Search memory. Default search_mode=auto fuses embedding similarity "
+                "(cosine) with keyword search: BM25 for ordinary queries, exact + BM25 "
+                "when the query has an identifier or quoted phrase, fuzzy BM25 when a "
+                "word is unknown (typo or other word form); `route` tells which. "
                 "Returns active durable nodes by default. "
                 "Facts with ttl_days are omitted until include_ttl=true "
                 "(still-living temporary facts only). "
                 "Use include_outdated=true to include outdated and archived nodes. "
-                "Results ranked by a hybrid score: cosine, plus a boost when the "
-                "query's identifiers (job/RUN id, symbol, S3 path, size) occur in the text, "
-                "plus a smaller recency boost. Raw cosine stays in `similarity`. "
+                "Embedding rank: cosine plus a boost when the query's identifiers "
+                "(job/RUN id, symbol, S3 path, size) occur in the text; newer facts "
+                "win ties, and 'latest/current/now' queries prefer recent facts. "
+                "Raw cosine stays in `similarity`. "
                 "If two hits already have a CONTRADICTS edge, they are listed in "
                 "`contradiction_pairs` and suggested_next points at get_trace / mark_outdated. "
                 "Supports multi-tenant isolation via owner_id. "
@@ -485,10 +489,13 @@ class GraphMemoryMCP(BaseGraphMemoryMCP):
                 "defaults to server SEARCH_TYPE when omitted. "
                 "Always includes suggested_next / do_not guidance. "
                 "Set compact=true for snippets under a token budget (expand via get_node / get_context). "
-                "search_mode: embedding (default, as above), exact (phrase/substring; "
-                "quote phrases to require each), fuzzy (typo-tolerant keywords), "
-                "bm25 (keyword ranking), or hybrid (RRF of hybrid_modes, default "
-                "embedding+bm25). rerank=true reorders top hits with a local cross-encoder (SEARCH_RERANK_STRATEGY: gated default, or replace/rrf/protect)."
+                "search_mode: auto (default, as above), embedding (vector only), "
+                "exact (phrase/substring; quote phrases to require each), fuzzy "
+                "(typo-tolerant keywords), bm25 (keyword ranking), or hybrid "
+                "(weighted RRF of hybrid_modes, default embedding+bm25). "
+                "rerank=true reorders top hits with a local cross-encoder fused "
+                "with the first-stage rank (SEARCH_RERANK_STRATEGY: rrf default, "
+                "or gated/replace/protect)."
             ),
         )
         def search(
