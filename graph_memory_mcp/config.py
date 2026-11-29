@@ -188,6 +188,36 @@ class MCPServerConfig(BaseSettings):
         validation_alias="SEARCH_BM25_STOPWORDS",
         description="Drop English/Russian stopwords from bm25/fuzzy queries",
     )
+    search_lexical_normalizer: str = Field(
+        default="snowball",
+        validation_alias="SEARCH_LEXICAL_NORMALIZER",
+        description=(
+            "Stemming/lemmatization for the explicit bm25, fuzzy and exact modes: "
+            "none | snowball | snowball-ru | lemma | lemma+en "
+            "(lemma needs the 'lemma' extra)"
+        ),
+    )
+    search_fusion_normalizer: str = Field(
+        default="none",
+        validation_alias="SEARCH_FUSION_NORMALIZER",
+        description=(
+            "Same choices, for the keyword lists inside auto and hybrid "
+            "(stemming did not change fused quality in the benchmarks)"
+        ),
+    )
+    search_lexical_fuzzy_stems: bool = Field(
+        default=True,
+        validation_alias="SEARCH_LEXICAL_FUZZY_STEMS",
+        description="fuzzy mode also expands query stems over the stem vocabulary",
+    )
+    search_fusion_cyrillic_scale: float = Field(
+        default=0.0,
+        validation_alias="SEARCH_FUSION_CYRILLIC_SCALE",
+        description=(
+            "auto: multiplier for the bm25/fuzzy weights when the query is Cyrillic "
+            "without a Latin word; 0 = embedding only for those queries"
+        ),
+    )
     search_fusion_bm25_weight: float = Field(
         default=0.3,
         validation_alias="SEARCH_FUSION_BM25_WEIGHT",

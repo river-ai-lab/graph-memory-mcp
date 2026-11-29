@@ -19,6 +19,7 @@ from graph_memory_mcp.graph_memory.hybrid_search import (
 )
 from graph_memory_mcp.graph_memory.lexical_search import (
     LEXICAL_MODES,
+    IndexVocab,
     LexicalIndex,
     cached_index,
     normalize_hybrid_modes,
@@ -34,6 +35,10 @@ from graph_memory_mcp.graph_memory.reranker import (
     normalize_rerank_strategy,
 )
 from graph_memory_mcp.graph_memory.search_rank import rerank_results
+from graph_memory_mcp.graph_memory.text_normalize import (
+    TermNormalizer,
+    make_normalizer,
+)
 from graph_memory_mcp.graph_memory.utils import (
     ensure_text,
     error_response,
@@ -284,6 +289,7 @@ def _lexical_indexes(
     status: Optional[str],
     metadata_filter: Optional[Dict],
     include_ttl: bool,
+    normalizer: Optional[TermNormalizer] = None,
 ) -> List[LexicalIndex]:
     """Cached lexical index per node type over the owner's filtered rows."""
     out: List[LexicalIndex] = []
@@ -307,18 +313,21 @@ def _lexical_indexes(
                 include_ttl=include_ttl,
             )
 
-        out.append(cached_index(db, key, _load))
+        out.append(cached_index(db, key, _load, normalizer))
     return out
 
 
 class _Vocab:
-    """Membership test over the vocabularies of several lexical indexes."""
+    """Membership test over the owner's lexical vocabularies (built on first use)."""
 
-    def __init__(self, indexes: List[LexicalIndex]):
-        self._indexes = indexes
+    def __init__(self, load_indexes):
+        self._load = load_indexes
+        self._vocab: Optional[IndexVocab] = None
 
     def __contains__(self, term: object) -> bool:
-        return any(term in index.df for index in self._indexes)
+        if self._vocab is None:
+            self._vocab = IndexVocab(self._load())
+        return term in self._vocab
 
 
 def _lexical_results(
@@ -387,6 +396,7 @@ def _fusion_weights(config: MCPServerConfig) -> FusionWeights:
         fuzzy=config.search_fusion_fuzzy_weight,
         exact=config.search_fusion_exact_weight,
         identifier_bm25=config.search_fusion_identifier_bm25_weight,
+        cyrillic_scale=config.search_fusion_cyrillic_scale,
     )
 
 
@@ -514,13 +524,23 @@ def search(
         else config.search_recency_weight
     )
 
+    normalizer = make_normalizer(
+        config.search_lexical_normalizer
+        if mode in LEXICAL_MODES
+        else config.search_fusion_normalizer,
+        fuzzy_stems=config.search_lexical_fuzzy_stems,
+    )
     indexes: Optional[List[LexicalIndex]] = None
 
     def _indexes() -> List[LexicalIndex]:
         nonlocal indexes
         if indexes is None:
             indexes = _lexical_indexes(
-                db, owner_id=owner_id, node_types=node_types, **filters
+                db,
+                owner_id=owner_id,
+                node_types=node_types,
+                normalizer=normalizer,
+                **filters,
             )
         return indexes
 
@@ -547,7 +567,7 @@ def search(
         if embedded is None:
             return _no_vector()
         per_mode["embedding"] = embedded
-        plan = plan_auto(query, _Vocab(_indexes()), weights, drop_stopwords=drop_stop)
+        plan = plan_auto(query, _Vocab(_indexes), weights, drop_stopwords=drop_stop)
         modes = plan.modes
         mode_weights = plan.weights
     elif mode == "hybrid":

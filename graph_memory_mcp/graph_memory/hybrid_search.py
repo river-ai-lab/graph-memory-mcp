@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Container, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from graph_memory_mcp.graph_memory.lexical_search import tokenize
@@ -148,6 +148,17 @@ def classify_query(query: Optional[str], vocab: Container[str]) -> str:
     return "natural"
 
 
+_CYR_LETTER = re.compile(r"[а-яёА-ЯЁ]")
+_LATIN_WORD = re.compile(r"[a-zA-Z]{3,}")
+
+
+def is_cyrillic(query: Optional[str]) -> bool:
+    """True for Cyrillic queries without a Latin word (a rare Latin tool name
+    inside a Russian question is exactly what keyword search is good at)."""
+    q = query or ""
+    return bool(_CYR_LETTER.search(q)) and not _LATIN_WORD.search(q)
+
+
 def wants_recency(query: Optional[str]) -> bool:
     """True for 'latest / current / now'-style questions (English and Russian)."""
     q = query or ""
@@ -163,6 +174,18 @@ class FusionWeights:
     fuzzy: float = 0.3
     exact: float = 1.0
     identifier_bm25: float = 1.0
+    # Multiplier for bm25/fuzzy when the query is mostly Cyrillic.
+    cyrillic_scale: float = 0.0
+
+    def for_query(self, query: Optional[str]) -> "FusionWeights":
+        """Weights adjusted for the query script (see ``cyrillic_scale``)."""
+        if self.cyrillic_scale == 1.0 or not is_cyrillic(query):
+            return self
+        return replace(
+            self,
+            bm25=self.bm25 * self.cyrillic_scale,
+            fuzzy=self.fuzzy * self.cyrillic_scale,
+        )
 
     def for_modes(self, modes: Sequence[str]) -> Dict[str, float]:
         table = {
@@ -196,7 +219,11 @@ def plan_auto(
     drop_stopwords: bool = True,
 ) -> SearchPlan:
     """Routing for ``search_mode="auto"``."""
-    kind = classify_query(query, vocab)
+    weights = weights.for_query(query)
+    if not identifiers(query) and weights.bm25 <= 0 and weights.fuzzy <= 0:
+        kind = "natural"  # no keyword retriever would run: skip the vocabulary
+    else:
+        kind = classify_query(query, vocab)
     if kind == "identifier":
         w = {
             "embedding": weights.embedding,

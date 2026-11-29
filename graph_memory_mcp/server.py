@@ -493,6 +493,8 @@ class GraphMemoryMCP(BaseGraphMemoryMCP):
                 "exact (phrase/substring; quote phrases to require each), fuzzy "
                 "(typo-tolerant keywords), bm25 (keyword ranking), or hybrid "
                 "(weighted RRF of hybrid_modes, default embedding+bm25). "
+                "bm25/fuzzy/exact match Russian and English word forms "
+                "(stemming; SEARCH_LEXICAL_NORMALIZER). "
                 "rerank=true reorders top hits with a local cross-encoder fused "
                 "with the first-stage rank (SEARCH_RERANK_STRATEGY: rrf default, "
                 "or gated/replace/protect)."
