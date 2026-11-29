@@ -85,7 +85,9 @@ def run(K, skip):
             head = [{"node_id": x} for x in order[:K]]
             r = [
                 h["node_id"]
-                for h in apply_strategy(q["q"], head, sc[:K], strategy="gated")
+                for h in apply_strategy(
+                    q["q"], head, sc[:K], strategy="gated", gate_margin=2.0
+                )
             ]
             v.append(mrr(r + order[K:], g))
         out[n] = round(sum(v) / len(v), 3)

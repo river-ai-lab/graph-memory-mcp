@@ -1,4 +1,126 @@
-# Search modes benchmark (Scenario 1 data)
+# Search modes benchmark
+
+## Search v2: `auto` routing, weighted fusion, recency as tie-break (current defaults)
+
+Offline harness, no graph DB and no chat LLM: `evalkit.py` mirrors the
+`search` handler on in-memory vectors (same lexical index, stopwords, routing,
+weighted RRF, recency rule and reranker strategies). Systems:
+
+- `embedding@old` / `hybrid@old`: previous defaults (global recency weight 0.10,
+  equal-weight RRF, no stopwords, uncapped lexical lists).
+- `embedding`: vector path with the new recency rule (weight 0, tie-break;
+  0.10 only for "latest / current / now" queries).
+- `hybrid`: embedding + BM25, BM25 weight 0.3, stopwords dropped, lexical list cap 30.
+- `auto` (new default): per-query route — identifier/quoted → embedding + exact
+  + BM25 (weights 1/1/1); a content word not in the owner's vocabulary →
+  embedding + fuzzy (1/0.3); otherwise embedding + BM25 (1/0.3).
+
+Embedder `intfloat/multilingual-e5-base` with `query: ` / `passage: ` prefixes.
+CIs are paired bootstrap 95% (5 000 resamples); `*` = interval excludes 0.
+
+Defaults chosen: `SEARCH_MODE=auto`, `SEARCH_FUSION_BM25_WEIGHT=0.3`,
+`SEARCH_FUSION_FUZZY_WEIGHT=0.3`, `SEARCH_FUSION_EXACT_WEIGHT=1`,
+`SEARCH_FUSION_IDENTIFIER_BM25_WEIGHT=1`, `SEARCH_FUSION_LEXICAL_CANDIDATES=30`,
+`SEARCH_FUSION_RRF_K=60`, `SEARCH_BM25_STOPWORDS=true`, `SEARCH_RECENCY_WEIGHT=0`,
+`SEARCH_RECENCY_INTENT_WEIGHT=0.10`, `SEARCH_RERANKER=false`,
+`SEARCH_RERANK_STRATEGY=rrf`. Weights were tuned on the LongMemEval mini set
+and the S1/Russian probes; the LongMemEval held-out set below was run once
+after the defaults were fixed.
+
+### LongMemEval-S retrieval (session-level, no LLM)
+
+Data (not committed, ~265 MB):
+
+```bash
+mkdir -p ~/.cache/graph-memory-bench
+curl -L -o ~/.cache/graph-memory-bench/longmemeval_s_cleaned.json \
+  https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
+uv run --extra torch python tests/benchmarks/search_modes/lme_eval.py \
+  --per-type 10 --seed 42                                   # tune set (60 q)
+uv run --extra torch python tests/benchmarks/search_modes/lme_eval.py \
+  --per-type 15 --seed 2026 --exclude-per-type 10 --exclude-seed 42   # held-out (90 q)
+```
+
+Each haystack turn is one fact (`created_at` = session date); the gold label is
+the evidence session, scored by the best rank of any of its turns. Abstention
+questions are excluded. Encoding 44k turns on CPU takes ~25 min; vectors are cached.
+
+Held-out, 90 questions (15 per type), 44 474 turns; auto routes 66 natural / 23 typo / 1 identifier:
+
+| system | NDCG@10 | R@1 | R@5 | MRR | ΔNDCG@10 vs embedding@old | Δ vs embedding |
+|---|---|---|---|---|---|---|
+| embedding@old | 0.899 | 0.844 | 0.989 | 0.908 | — | |
+| embedding | 0.953 | 0.933 | 0.989 | 0.963 | +0.054 [+0.030, +0.081]* | — |
+| hybrid@old | 0.947 | 0.933 | 0.989 | 0.957 | +0.048 [+0.014, +0.082]* | −0.006 [−0.032, +0.017] |
+| hybrid | 0.959 | 0.933 | 1.000 | 0.961 | +0.060 [+0.033, +0.089]* | +0.006 [−0.007, +0.021] |
+| **auto** | **0.964** | **0.944** | **1.000** | **0.969** | +0.065 [+0.040, +0.095]* | +0.012 [+0.002, +0.024]* |
+
+Tune set, 60 questions: embedding@old 0.885, embedding 0.925, hybrid@old 0.934,
+hybrid 0.968, auto 0.964 (auto vs embedding@old +0.079 [+0.036, +0.127]*).
+
+Most of the gain over `embedding@old` comes from dropping the global recency
+boost (LongMemEval haystacks put distractor sessions on later dates); BM25/fuzzy
+fusion adds a further small but significant gain on top.
+
+### Scenario 1 regression (`s1_eval.py`, MRR)
+
+| noise | set | embedding@old | hybrid@old | hybrid | auto |
+|---|---|---|---|---|---|
+| 0 | S1 (40) | 0.988 | 0.938 | 0.988 | 0.988 |
+| 0 | typo (16) | 1.000 | 0.688 | 0.927 | 1.000 |
+| 0 | ident (12) / agent (8) | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 |
+| 1k | S1 / typo | 0.988 / 1.000 | 0.983 / 0.906 | 0.988 / 1.000 | 0.988 / 1.000 |
+| 10k | S1 | 0.949 | 0.988 | 0.988 | 0.988 (+0.038 [0, +0.093]) |
+| 10k | agent (8) | 0.891 | 0.938 | 0.917 | 0.906 |
+
+`auto` never loses to the old default here; ident/typo stay at 1.0.
+
+### Russian / cross-lingual probe (`ru_eval.py`, MRR)
+
+30 handwritten facts in the agent style (Russian, plus 4 English for cross-lingual
+queries; includes old/new pairs for recency) + 600 templated distractors; 42 queries.
+
+| group | n | embedding@old | embedding | hybrid@old | auto |
+|---|---|---|---|---|---|
+| all | 42 | 0.668 | 0.842 | 0.725 | 0.813 (+0.145 [+0.059, +0.240]* vs old) |
+| ru_para | 16 | 0.569 | 0.835 | 0.672 | 0.758 |
+| ru_typo | 6 | 0.774 | 1.000 | 1.000 | 1.000 |
+| ru_ident | 6 | 1.000 | 1.000 | 1.000 | 1.000 |
+| ru_recency | 6 | 1.000 | 1.000 | 0.917 | 1.000 |
+| cross (RU↔EN) | 8 | 0.292 | 0.503 | 0.275 | 0.503 |
+
+Known gap: on Russian paraphrases `auto` is below pure `embedding` (0.758 vs
+0.835, CI includes 0): BM25 has no Russian morphology, so repeated names in
+distractors win lexical votes. Snowball stemming and coverage-scaled BM25
+weights were tried and rejected (worse on LongMemEval and S1).
+
+### Reranker (optional, off by default)
+
+`SEARCH_RERANK_STRATEGY=rrf` fuses cross-encoder order with the first-stage order.
+Multilingual `onnx-community/bge-reranker-v2-m3-ONNX` (`onnx/model_int8.onnx`,
+~570 MB) loads via `SEARCH_RERANKER_ONNX_FILE`.
+
+- Russian probe: auto+rerank 0.715 vs auto 0.813 (CE weight 1); 0.774 with CE
+  weight 0.5. It flips recency pairs (CE ignores dates).
+- S1 noise 1k: auto+rerank 0.892 vs 0.988 (significant); identifier twins drop.
+- Latency, top 10 short facts, 4 threads: median 158–191 ms, p95 238–291 ms
+  (vs ~30 ms first stage).
+- LongMemEval held-out (long English chat turns): auto+rerank NDCG@10 0.978 vs
+  auto 0.964 (R@1 0.978 vs 0.944; vs embedding +0.025 [+0.009, +0.043]* compared
+  with +0.012 for auto). Latency median 838 ms, p95 1586 ms per query (top 10, 4 threads).
+
+Conclusion: keep rerank off by default. It helps on long English conversational
+turns but lowers quality on short agent-style facts and Russian (it ignores
+dates and identifier twins) and costs 5-25× the first-stage latency. Enable it
+per call (`rerank=true`) or per deployment when the memory looks like LongMemEval.
+
+Harness: `evalkit.py` (shared systems, metrics, paired bootstrap),
+`lme_eval.py`, `s1_eval.py`, `ru_eval.py`. Every script accepts
+`--reranker MODEL --reranker-onnx-file FILE --rerank-strategy rrf --rerank-weight W`.
+
+---
+
+## Earlier results (Scenario 1 data, `run.py`, previous defaults)
 
 Generated by `run.py` (no chat LLM). `search(limit=100, node_types=["Fact"])` per system.
 Question sets: **S1** = 40 Scenario 1 questions (chain2/chain3/aggregate/current/control); **typo** = 16 core facts queried with one character transposition in every capitalised word; **ident** = 12 bare ticket ids (`OPS-48200`) with a one-digit-apart twin fact in the graph.
