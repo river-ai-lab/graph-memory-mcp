@@ -133,17 +133,6 @@ def test_search_modes_on_store(memory_backend):
         assert r["results"][0]["node_id"] == ids[texts[1]]
         assert "score" in r["results"][0]
 
-        # Explicit bm25 stems Russian word forms by default (SEARCH_LEXICAL_NORMALIZER).
-        ru = create_node(
-            db,
-            cfg,
-            text="Бэкапы базы заказов хранятся в бакете",
-            owner_id=owner,
-            auto_link=False,
-        )
-        r = search(db, cfg, query="копия заказа", owner_id=owner, search_mode="bm25")
-        assert r["results"][0]["node_id"] == ru["node"]["node_id"]
-
         # A write must be visible to the cached lexical index.
         new = create_node(
             db, cfg, text="Zebra migration finished", owner_id=owner, auto_link=False
@@ -301,33 +290,88 @@ def test_rerank_top10_keeps_tail_with_large_limit():
 
 
 @pytest.mark.nodb
-def test_query_routing_and_stopwords():
+def test_query_routing_is_language_agnostic():
     from graph_memory_mcp.graph_memory.hybrid_search import (
         classify_query,
-        content_terms,
         exact_query,
         plan_auto,
-        wants_recency,
     )
 
-    vocab = {"alice", "prefers", "coffee", "budget", "project", "orion"}
+    vocab = {"alice", "prefers", "coffee", "budget", "project", "orion", "бюджет"}
     assert classify_query("OPS-48200", vocab) == "identifier"
+    assert classify_query("задача OPS-48217", vocab) == "identifier"
+    assert classify_query("файл отчёт-2024.xlsx", vocab) == "identifier"
     assert classify_query('notes about "dark roast"', vocab) == "identifier"
     assert classify_query("what does alice prefer", vocab) == "typo"
     assert classify_query("alice coffee", vocab) == "natural"
+    assert classify_query("бюджет", vocab) == "natural"
+    assert classify_query("бюджэт", vocab) == "typo"
+    assert classify_query("to be or not", vocab) == "natural"  # < 4 letters / no OOV
     assert exact_query("what happened with OPS-48200 today") == '"OPS-48200"'
-    assert content_terms("What is the budget of the project?") == ["budget", "project"]
-    assert content_terms("что известно про бюджет проекта") == ["бюджет", "проекта"]
-    assert content_terms("what is it") == ["what", "is", "it"]  # all stopwords: keep
-    assert wants_recency("What is the current budget?")
-    assert wants_recency("какая сейчас версия")
-    assert wants_recency("последний релиз")
-    assert not wants_recency("Where was Anton born?")
 
     plan = plan_auto("alice coffee", vocab)
+    assert plan.kind == "natural"
     assert plan.weights == {"embedding": 1.0, "bm25": 0.3}
     assert plan_auto("alise cofee", vocab).modes == ("embedding", "fuzzy")
     assert set(plan_auto("OPS-48200", vocab).modes) == {"embedding", "exact", "bm25"}
+
+
+@pytest.mark.nodb
+def test_query_terms_drop_over_common_tokens_statistically():
+    from graph_memory_mcp.graph_memory.lexical_search import IndexStats
+
+    def row(i, text):
+        return [f"n{i}", "Fact", text, None, 1, "{}", 0.0]
+
+    rows = [row(i, f"the report number{i} шаблон") for i in range(60)]
+    rows += [row(100 + i, f"alpha beta{i} report") for i in range(40)]
+    stats = IndexStats([LexicalIndex.build(rows)])
+    assert stats.n_docs == 100 and stats.df("the") == 60 and "шаблон" in stats
+    kw = dict(max_df_ratio=0.3, min_docs=50)
+    # "the" (60%) and "report" (100%) are dropped, the rare term is kept
+    assert stats.query_terms("the report number7", **kw) == ["number7"]
+    assert stats.query_terms("отчёт шаблон", **kw) == ["отчёт"]  # unseen term kept
+    # nothing is left: keep everything
+    assert stats.query_terms("the report", **kw) == ["the", "report"]
+    # disabled: ratio 1.0, or a corpus below min_docs
+    assert stats.query_terms("the report number7", max_df_ratio=1.0, min_docs=50) == [
+        "the",
+        "report",
+        "number7",
+    ]
+    assert stats.query_terms("the report number7", max_df_ratio=0.3, min_docs=500) == [
+        "the",
+        "report",
+        "number7",
+    ]
+    small = IndexStats([LexicalIndex.build(rows[:10])])
+    assert small.query_terms("the report", **kw) == ["the", "report"]
+
+
+@pytest.mark.nodb
+def test_search_scored_confidence():
+    index = LexicalIndex.build(ROWS)
+    hits, strong = index.search_scored("kubernetes autoscaler limits", "bm25", 5)
+    assert _ids(hits)[0] == "c"
+    hits, weak = index.search_scored("kubernetes zebra unicorn giraffe", "bm25", 5)
+    assert _ids(hits)[0] == "c" and 0 < weak < strong <= 1.0
+    assert index.search_scored("zebra", "bm25", 5) == ([], 0.0)
+    assert index.search_scored('"gpu-7"', "exact", 5)[1] == 1.0
+
+
+@pytest.mark.nodb
+def test_prefer_recent_is_an_explicit_parameter():
+    import inspect
+
+    from graph_memory_mcp.config import MCPServerConfig
+    from graph_memory_mcp.graph_memory import hybrid_search
+
+    assert not hasattr(hybrid_search, "wants_recency")
+    assert "prefer_recent" in inspect.signature(search).parameters
+    fields = MCPServerConfig.model_fields  # defaults, independent of a local .env
+    assert fields["search_recency_weight"].default == 0.0
+    assert fields["search_recency_intent_weight"].default > 0
+    assert fields["search_lexical_min_confidence"].default == 0.5
 
 
 @pytest.mark.nodb
@@ -390,89 +434,3 @@ def test_recency_breaks_ties_without_weight():
     )
     assert [r["node_id"] for r in out] == ["new", "old"]
     assert out[0]["score"] == out[1]["score"]
-
-
-RU_ROWS = [
-    [
-        "a",
-        "Fact",
-        "Бэкапы базы заказов хранятся в бакете shop-backups",
-        None,
-        1,
-        "{}",
-        0.0,
-    ],
-    ["b", "Fact", "Отчёт по выручке уходит финансовому директору", None, 1, "{}", 0.0],
-    ["c", "Fact", "Deploying services to the staging clusters", None, 1, "{}", 0.0],
-]
-
-
-@pytest.mark.nodb
-def test_normalizer_skips_identifiers_and_keeps_raw_terms():
-    from graph_memory_mcp.graph_memory.text_normalize import make_normalizer
-
-    norm = make_normalizer("snowball")
-    assert norm is not None
-    assert norm.stem("бюджета") == norm.stem("бюджет") == "бюджет"
-    assert norm.stem("services") == norm.stem("service")
-    assert norm.stem("gpu7") is None and norm.stem("run_2025") is None
-    assert norm.terms(["заказов"]) == ["~" + norm.stem("заказов")]
-    assert make_normalizer("none") is None
-    with pytest.raises(ValueError):
-        make_normalizer("magic")
-
-
-@pytest.mark.nodb
-def test_stemmed_index_matches_word_forms_raw_index_does_not():
-    from graph_memory_mcp.graph_memory.text_normalize import make_normalizer
-
-    raw = LexicalIndex.build(RU_ROWS)
-    stemmed = LexicalIndex.build(RU_ROWS, make_normalizer("snowball"))
-    assert raw.search("заказа выручка", "bm25", 5) == []
-    assert _ids(stemmed.search("заказа", "bm25", 5)) == ["a"]
-    assert _ids(stemmed.search("deploy service cluster", "bm25", 5))[0] == "c"
-    # an exact form scores above a stem-only match
-    exact = stemmed.search("заказов", "bm25", 5)[0][1]
-    inflected = stemmed.search("заказом", "bm25", 5)[0][1]
-    assert exact > inflected > 0
-    # vocabulary knows inflected forms through their stem
-    assert "заказом" not in raw.df and not raw.knows("заказом")
-    assert stemmed.knows("заказом") and "заказом" in stemmed.vocab
-
-
-@pytest.mark.nodb
-def test_fuzzy_stems_and_replace_mode():
-    from graph_memory_mcp.graph_memory.text_normalize import make_normalizer
-
-    fz = LexicalIndex.build(RU_ROWS, make_normalizer("snowball", fuzzy_stems=True))
-    assert _ids(fz.search("директору выручки отчета", "fuzzy", 5))[0] == "b"
-    only = LexicalIndex.build(RU_ROWS, make_normalizer("snowball", keep_raw=False))
-    assert not any(t.startswith("~") for t in only.df)
-    assert _ids(only.search("отчёты по выручке", "bm25", 5))[0] == "b"
-
-
-@pytest.mark.nodb
-def test_cyrillic_scale_routing():
-    from graph_memory_mcp.graph_memory.hybrid_search import (
-        FusionWeights,
-        is_cyrillic,
-        plan_auto,
-    )
-
-    assert is_cyrillic("где лежат бэкапы заказов")
-    assert not is_cyrillic("где лежит state Terraform")
-    assert not is_cyrillic("what is the budget")
-
-    class NoVocab:
-        def __contains__(self, term):  # pragma: no cover - must not be called
-            raise AssertionError("vocabulary should not be consulted")
-
-    off = FusionWeights(cyrillic_scale=0.0)
-    plan = plan_auto("где лежат бэкапы заказов", NoVocab(), off)
-    assert plan.modes == ("embedding",) and plan.kind == "natural"
-    mixed = plan_auto("где лежит state Terraform", {"лежит", "state", "terraform"}, off)
-    assert mixed.modes == ("embedding", "bm25")
-    ident = plan_auto("задача OPS-48217", NoVocab(), off)
-    assert ident.kind == "identifier" and "exact" in ident.modes
-    half = FusionWeights(cyrillic_scale=0.5).for_query("бэкапы заказов")
-    assert half.bm25 == pytest.approx(0.15) and half.fuzzy == pytest.approx(0.15)

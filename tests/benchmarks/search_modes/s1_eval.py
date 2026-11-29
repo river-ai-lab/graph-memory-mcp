@@ -23,20 +23,18 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 from evalkit import (  # noqa: E402
     Corpus,
-    Settings,
     add_variant_args,
     apply_rerank,
     make_embedder,
     mrr,
     recall_at,
     run_system,
+    settings_from,
     systems_from,
     table,
 )
 from generate import build  # noqa: E402
 from run import probe_sets  # noqa: E402
-
-from graph_memory_mcp.graph_memory.hybrid_search import FusionWeights  # noqa: E402
 
 CACHE = Path.home() / ".cache" / "graph-memory-bench"
 
@@ -77,6 +75,7 @@ def main() -> None:
     ap.add_argument("--rerank-strategy", default="rrf")
     ap.add_argument("--rerank-weight", type=float, default=1.0)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--out", default=None, help="write per-query MRR JSON here")
     add_variant_args(ap)
     a = ap.parse_args()
     base_systems = systems_from(a.variants)
@@ -102,7 +101,8 @@ def main() -> None:
         )
     )
     systems = base_systems + (["embedding+rerank", "auto+rerank"] if a.reranker else [])
-    s = Settings(weights=FusionWeights(cyrillic_scale=a.cyrillic_scale))
+    s = settings_from(a)
+    dump: dict = {}
     for noise in a.noise:
         n = len(base) + noise
         corpus = Corpus(
@@ -137,6 +137,9 @@ def main() -> None:
                 for name, rk in ranked.items():
                     res[g][name]["MRR"].append(mrr(rk, gold))
                     res[g][name]["R@5"].append(recall_at(rk, gold, 5))
+        dump[str(noise)] = {
+            g: {name: v["MRR"] for name, v in per.items()} for g, per in res.items()
+        }
         print(f"\n### noise {noise} ({n} facts)")
         for g in groups:
             print(f"\n{g} (n={len(groups[g])})")
@@ -146,6 +149,10 @@ def main() -> None:
                 f"\nrerank latency (top {a.rerank_top_k}): median {np.median(timings):.0f} ms, "
                 f"p95 {np.percentile(timings, 95):.0f} ms"
             )
+    if a.out:
+        import json
+
+        Path(a.out).write_text(json.dumps(dump) + "\n")
 
 
 if __name__ == "__main__":

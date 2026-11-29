@@ -31,15 +31,11 @@ import numpy as np
 
 from graph_memory_mcp.graph_memory.hybrid_search import (
     FusionWeights,
-    exact_query,
     fused_order,
-    lexical_query,
     plan_auto,
-    wants_recency,
 )
-from graph_memory_mcp.graph_memory.lexical_search import LexicalIndex
+from graph_memory_mcp.graph_memory.lexical_search import IndexStats, LexicalIndex
 from graph_memory_mcp.graph_memory.search_rank import rerank_results
-from graph_memory_mcp.graph_memory.text_normalize import make_normalizer
 
 BASE_SYSTEMS = ("embedding@old", "embedding", "hybrid@old", "hybrid", "auto")
 
@@ -48,26 +44,41 @@ def add_variant_args(ap) -> None:
     ap.add_argument(
         "--variants",
         default="",
-        help="extra systems, comma separated, e.g. auto~snowball,hybrid~lemma+en "
-        f"(index variants: {', '.join(repr(v) for v in VARIANTS if v)})",
+        help="extra diagnostic systems, comma separated: bm25, fuzzy (keyword "
+        "retriever alone)",
     )
     ap.add_argument("--baseline", default="embedding@old", help="CI reference system")
     ap.add_argument(
-        "--cyrillic-scale",
+        "--max-df",
         type=float,
-        default=FusionWeights().cyrillic_scale,
-        help="multiply bm25/fuzzy auto weights for Cyrillic queries without a "
-        "Latin word (default = SEARCH_FUSION_CYRILLIC_SCALE default)",
+        default=None,
+        help="query-term document-frequency cutoff (default SEARCH_QUERY_TERM_MAX_DF)",
+    )
+    ap.add_argument("--min-docs", type=int, default=None)
+    ap.add_argument(
+        "--min-confidence",
+        type=float,
+        default=0.5,
+        help="drop the BM25/fuzzy list of non-identifier auto routes below this confidence",
     )
 
 
 def systems_from(variants: str) -> List[str]:
     extra = [v.strip() for v in variants.split(",") if v.strip()]
     for v in extra:
-        _, _, variant = v.partition("~")
-        if variant not in VARIANTS:
-            raise SystemExit(f"unknown variant {v!r}")
+        if v not in ("bm25", "fuzzy"):
+            raise SystemExit(f"unknown system {v!r}")
     return list(BASE_SYSTEMS) + extra
+
+
+def settings_from(a) -> "Settings":
+    s = Settings()
+    if a.max_df is not None:
+        s.max_df_ratio = a.max_df
+    if a.min_docs is not None:
+        s.min_docs = a.min_docs
+    s.min_confidence = a.min_confidence
+    return s
 
 
 @dataclass
@@ -82,29 +93,13 @@ class Settings:
     weights: FusionWeights = field(default_factory=FusionWeights)
     rrf_k: int = 60
     lexical_candidates: int = 30
-    drop_stopwords: bool = True
+    max_df_ratio: float = 0.3
+    min_docs: int = 50
+    min_confidence: float = 0.5
 
     @property
     def candidate_limit(self) -> int:
         return max(self.limit * 5, self.limit)
-
-
-# Lexical-index variants: ``auto~<name>`` / ``hybrid~<name>`` run on the index
-# built with that normalizer (see text_normalize). ``""`` is the raw index.
-VARIANTS: Dict[str, Dict] = {
-    "": {},
-    "snowball": {"kind": "snowball"},
-    "snowball-ru": {"kind": "snowball-ru"},
-    "lemma": {"kind": "lemma"},
-    "lemma+en": {"kind": "lemma+en"},
-    "snowball.w5": {"kind": "snowball", "stem_weight": 0.5},
-    "snowball.fz": {"kind": "snowball", "fuzzy_stems": True},
-    "snowball.rawvocab": {"kind": "snowball", "stem_vocab": False},
-    "lemma+en.w5": {"kind": "lemma+en", "stem_weight": 0.5},
-    "lemma+en.fz": {"kind": "lemma+en", "fuzzy_stems": True},
-    "snowball.only": {"kind": "snowball", "keep_raw": False},
-    "lemma+en.only": {"kind": "lemma+en", "keep_raw": False},
-}
 
 
 @dataclass
@@ -116,26 +111,16 @@ class Corpus:
     vectors: np.ndarray
     created_at: Optional[List[int]] = None
     index: LexicalIndex = field(init=False)
-    build_ms: Dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self._rows = [
-            [i, "Fact", t, None, None, "{}", 0.0] for i, t in zip(self.ids, self.texts)
-        ]
-        self._indexes: Dict[str, LexicalIndex] = {}
-        self.index = self.index_for("")
+        self.index = LexicalIndex.build(
+            [
+                [i, "Fact", t, None, None, "{}", 0.0]
+                for i, t in zip(self.ids, self.texts)
+            ]
+        )
+        self.stats = IndexStats([self.index])
         self._pos = {i: n for n, i in enumerate(self.ids)}
-
-    def index_for(self, variant: str) -> LexicalIndex:
-        if variant not in self._indexes:
-            kw = dict(VARIANTS[variant])
-            norm = make_normalizer(kw.pop("kind", None), **kw) if kw else None
-            if variant and norm is None:
-                raise RuntimeError(f"normalizer {variant!r} unavailable")
-            t = time.perf_counter()
-            self._indexes[variant] = LexicalIndex.build(self._rows, norm)
-            self.build_ms[variant] = (time.perf_counter() - t) * 1000
-        return self._indexes[variant]
 
     def text(self, node_id: str) -> str:
         return self.texts[self._pos[node_id]]
@@ -173,11 +158,16 @@ def _dense(
     )
 
 
-def _lex(
-    corpus: Corpus, query: str, mode: str, limit: int, variant: str = ""
-) -> List[str]:
-    index = corpus.index_for(variant)
-    return [row[0] for row, _ in index.search(query, mode, limit)]
+def _lex(corpus: Corpus, query: str, mode: str, limit: int) -> List[str]:
+    return [row[0] for row, _ in corpus.index.search(query, mode, limit)]
+
+
+def lexical_query(corpus: Corpus, query: str, s: Settings) -> str:
+    return " ".join(
+        corpus.stats.query_terms(
+            query, max_df_ratio=s.max_df_ratio, min_docs=s.min_docs
+        )
+    )
 
 
 def run_system(
@@ -187,18 +177,17 @@ def run_system(
     query: str,
     s: Settings,
     now_ms: Optional[int] = None,
+    prefer_recent: bool = False,
 ) -> tuple[List[str], str]:
     """Ranked node ids for one base system, plus the auto route (or '')."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     cand = s.candidate_limit
-    name, _, variant = name.partition("~")
-    if name in ("bm25", "fuzzy"):  # lexical retriever alone (diagnostic)
-        lq = lexical_query(query, drop_stopwords=s.drop_stopwords)
-        return _lex(corpus, lq, name, cand, variant), ""
+    if name in ("bm25", "fuzzy"):  # keyword retriever alone (diagnostic)
+        return _lex(corpus, lexical_query(corpus, query, s), name, cand), ""
     if name == "embedding@old":
         rows = _dense(corpus, qvec, query, s, s.old_recency_weight, now_ms)
         return [r["node_id"] for r in rows], ""
-    recency_w = s.recency_intent_weight if wants_recency(query) else s.recency_weight
+    recency_w = s.recency_intent_weight if prefer_recent else s.recency_weight
     dense_rows = _dense(corpus, qvec, query, s, recency_w, now_ms)
     dense = [r["node_id"] for r in dense_rows]
     recency = {r["node_id"]: r["recency"] for r in dense_rows}
@@ -213,27 +202,26 @@ def run_system(
         order = fused_order(lists, {"embedding": 1.0, "bm25": 1.0}, k=60)
         return [i for i, _ in order[:cand]], ""
     lex_cap = min(cand, s.lexical_candidates)
-    lq = lexical_query(query, drop_stopwords=s.drop_stopwords)
+    lq = lexical_query(corpus, query, s)
     lists: Dict[str, List[str]] = {"embedding": dense}
-
-    def add(mode: str, q: str) -> None:
-        lists[mode] = _lex(corpus, q, mode, lex_cap, variant)
-
     if name == "hybrid":
         weights = s.weights.for_modes(("embedding", "bm25"))
-        add("bm25", lq)
+        lists["bm25"] = _lex(corpus, lq, "bm25", lex_cap)
         route = ""
     elif name == "auto":
-        plan = plan_auto(
-            query,
-            corpus.index_for(variant).vocab,
-            s.weights,
-            drop_stopwords=s.drop_stopwords,
-        )
-        weights, route = plan.weights, plan.kind
+        plan = plan_auto(query, corpus.stats, s.weights)
+        weights, route = dict(plan.weights), plan.kind
         for mode in plan.modes:
-            if mode != "embedding":
-                add(mode, exact_query(query) if mode == "exact" else lq)
+            if mode == "embedding":
+                continue
+            if mode == "exact":
+                lists[mode] = _lex(corpus, plan.exact_query, mode, lex_cap)
+                continue
+            hits, conf = corpus.index.search_scored(lq, mode, lex_cap)
+            lists[mode] = [row[0] for row, _ in hits]
+            if route != "identifier" and conf < s.min_confidence:
+                weights.pop(mode, None)
+                lists.pop(mode)
     else:
         raise ValueError(name)
     order = fused_order(lists, weights, k=s.rrf_k, tie_break=recency)

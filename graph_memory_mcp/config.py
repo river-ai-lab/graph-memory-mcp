@@ -168,8 +168,8 @@ class MCPServerConfig(BaseSettings):
         default=0.10,
         validation_alias="SEARCH_RECENCY_INTENT_WEIGHT",
         description=(
-            "Recency weight for 'latest / current / now' style queries "
-            "(English and Russian); 0 disables"
+            "Recency weight when a search sets prefer_recent=true "
+            "(latest / current questions); 0 disables"
         ),
     )
     search_recency_half_life_days: float = Field(
@@ -183,39 +183,25 @@ class MCPServerConfig(BaseSettings):
             "Default search_mode: auto | embedding | exact | fuzzy | bm25 | hybrid"
         ),
     )
-    search_bm25_stopwords: bool = Field(
-        default=True,
-        validation_alias="SEARCH_BM25_STOPWORDS",
-        description="Drop English/Russian stopwords from bm25/fuzzy queries",
-    )
-    search_lexical_normalizer: str = Field(
-        default="snowball",
-        validation_alias="SEARCH_LEXICAL_NORMALIZER",
+    search_query_term_max_df: float = Field(
+        default=0.3,
+        validation_alias="SEARCH_QUERY_TERM_MAX_DF",
         description=(
-            "Stemming/lemmatization for the explicit bm25, fuzzy and exact modes: "
-            "none | snowball | snowball-ru | lemma | lemma+en "
-            "(lemma needs the 'lemma' extra)"
+            "bm25/fuzzy/hybrid/auto: drop query words found in more than this share "
+            "of the owner's documents (language-agnostic stopwords); 1 = keep all"
         ),
     )
-    search_fusion_normalizer: str = Field(
-        default="none",
-        validation_alias="SEARCH_FUSION_NORMALIZER",
-        description=(
-            "Same choices, for the keyword lists inside auto and hybrid "
-            "(stemming did not change fused quality in the benchmarks)"
-        ),
+    search_query_term_min_docs: int = Field(
+        default=50,
+        validation_alias="SEARCH_QUERY_TERM_MIN_DOCS",
+        description="Skip the document-frequency cutoff below this many documents",
     )
-    search_lexical_fuzzy_stems: bool = Field(
-        default=True,
-        validation_alias="SEARCH_LEXICAL_FUZZY_STEMS",
-        description="fuzzy mode also expands query stems over the stem vocabulary",
-    )
-    search_fusion_cyrillic_scale: float = Field(
-        default=0.0,
-        validation_alias="SEARCH_FUSION_CYRILLIC_SCALE",
+    search_lexical_min_confidence: float = Field(
+        default=0.5,
+        validation_alias="SEARCH_LEXICAL_MIN_CONFIDENCE",
         description=(
-            "auto: multiplier for the bm25/fuzzy weights when the query is Cyrillic "
-            "without a Latin word; 0 = embedding only for those queries"
+            "auto mode, non-identifier routes: drop the BM25/fuzzy list when its best "
+            "hit covers less than this share of the query's IDF mass (0 = never drop)"
         ),
     )
     search_fusion_bm25_weight: float = Field(

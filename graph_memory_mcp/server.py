@@ -479,7 +479,8 @@ class GraphMemoryMCP(BaseGraphMemoryMCP):
                 "Use include_outdated=true to include outdated and archived nodes. "
                 "Embedding rank: cosine plus a boost when the query's identifiers "
                 "(job/RUN id, symbol, S3 path, size) occur in the text; newer facts "
-                "win ties, and 'latest/current/now' queries prefer recent facts. "
+                "win ties; set prefer_recent=true for latest/current questions to boost "
+                "recent facts (any language). "
                 "Raw cosine stays in `similarity`. "
                 "If two hits already have a CONTRADICTS edge, they are listed in "
                 "`contradiction_pairs` and suggested_next points at get_trace / mark_outdated. "
@@ -493,8 +494,7 @@ class GraphMemoryMCP(BaseGraphMemoryMCP):
                 "exact (phrase/substring; quote phrases to require each), fuzzy "
                 "(typo-tolerant keywords), bm25 (keyword ranking), or hybrid "
                 "(weighted RRF of hybrid_modes, default embedding+bm25). "
-                "bm25/fuzzy/exact match Russian and English word forms "
-                "(stemming; SEARCH_LEXICAL_NORMALIZER). "
+                "Very common query words are dropped per owner by document frequency. "
                 "rerank=true reorders top hits with a local cross-encoder fused "
                 "with the first-stage rank (SEARCH_RERANK_STRATEGY: rrf default, "
                 "or gated/replace/protect)."
@@ -515,6 +515,7 @@ class GraphMemoryMCP(BaseGraphMemoryMCP):
             search_mode: str | None = None,
             hybrid_modes: list[str] | None = None,
             rerank: bool | None = None,
+            prefer_recent: bool = False,
         ) -> dict:
             return mcp_handlers_search.search(
                 db,
@@ -533,6 +534,7 @@ class GraphMemoryMCP(BaseGraphMemoryMCP):
                 search_mode=search_mode,
                 hybrid_modes=hybrid_modes,
                 rerank=rerank,
+                prefer_recent=prefer_recent,
             )
 
         @mcp.tool(

@@ -37,19 +37,17 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 from evalkit import (  # noqa: E402
     Corpus,
-    Settings,
     add_variant_args,
     apply_rerank,
     make_embedder,
     mrr,
     recall_at,
     run_system,
+    settings_from,
     systems_from,
     table,
 )
 from s1_eval import cached_vectors  # noqa: E402
-
-from graph_memory_mcp.graph_memory.hybrid_search import FusionWeights  # noqa: E402
 
 DAY = 86_400_000
 
@@ -243,6 +241,12 @@ def main() -> None:
     ap.add_argument("--rerank-strategy", default="rrf")
     ap.add_argument("--rerank-weight", type=float, default=1.0)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--out", default=None, help="write per-query MRR JSON here")
+    ap.add_argument(
+        "--recency-oracle",
+        action="store_true",
+        help="call search with prefer_recent=true for the ru_recency queries",
+    )
     add_variant_args(ap)
     a = ap.parse_args()
     base_systems = systems_from(a.variants)
@@ -266,12 +270,14 @@ def main() -> None:
     systems = base_systems + (["embedding+rerank", "auto+rerank"] if a.reranker else [])
     groups = sorted({g for g, _, _ in QUERIES})
     res = {g: {n: {"MRR": [], "R@1": []} for n in systems} for g in ["all", *groups]}
-    s = Settings(weights=FusionWeights(cyrillic_scale=a.cyrillic_scale))
+    s = settings_from(a)
     timings: list = []
     for (g, q, gold), qv in zip(QUERIES, qvecs):
         ranked = {}
         for name in base_systems:
-            ranked[name], _ = run_system(name, corpus, qv, q, s, now)
+            ranked[name], _ = run_system(
+                name, corpus, qv, q, s, now, a.recency_oracle and g == "ru_recency"
+            )
         if a.reranker:
             for b in ("embedding", "auto"):
                 ranked[f"{b}+rerank"] = apply_rerank(
@@ -301,6 +307,11 @@ def main() -> None:
             f"\nrerank latency (top {a.rerank_top_k}): median {np.median(timings):.0f} ms, "
             f"p95 {np.percentile(timings, 95):.0f} ms"
         )
+    if a.out:
+        import json
+
+        dump = {g: {n: v["MRR"] for n, v in per.items()} for g, per in res.items()}
+        Path(a.out).write_text(json.dumps(dump) + "\n")
 
 
 if __name__ == "__main__":

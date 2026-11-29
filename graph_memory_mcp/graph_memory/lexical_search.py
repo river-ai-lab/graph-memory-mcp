@@ -14,9 +14,6 @@ Scoring:
 * ``fuzzy``: each query term is expanded to vocabulary terms whose character
   trigram Jaccard similarity is at least ``FUZZY_MIN_SIM``. A matched term's
   BM25 contribution is scaled by that similarity, so exact hits still win.
-
-With a ``TermNormalizer`` (see ``text_normalize``) every document and query
-token also contributes a ``~stem`` term, so word forms match each other.
 """
 
 from __future__ import annotations
@@ -27,8 +24,6 @@ import threading
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
-
-from graph_memory_mcp.graph_memory.text_normalize import STEM_PREFIX, TermNormalizer
 
 TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 _QUOTED = re.compile(r'"([^"]+)"')
@@ -129,28 +124,15 @@ class LexicalIndex:
     trigram_vocab: Dict[str, List[str]] = field(
         default_factory=lambda: defaultdict(list)
     )
-    stem_trigram_vocab: Dict[str, List[str]] = field(
-        default_factory=lambda: defaultdict(list)
-    )
     avgdl: float = 0.0
-    normalizer: Optional[TermNormalizer] = None
 
     @classmethod
-    def build(
-        cls,
-        rows: Iterable[List[Any]],
-        normalizer: Optional[TermNormalizer] = None,
-    ) -> "LexicalIndex":
-        index = cls(rows=list(rows), normalizer=normalizer)
+    def build(cls, rows: Iterable[List[Any]]) -> "LexicalIndex":
+        index = cls(rows=list(rows))
         for i, row in enumerate(index.rows):
             text = row[2] if len(row) > 2 else ""
             toks = tokenize(text)
-            if normalizer is not None and not normalizer.keep_raw:
-                tf = Counter(normalizer.replace(toks))
-            else:
-                tf = Counter(toks)
-                if normalizer is not None:
-                    tf.update(normalizer.terms(toks))
+            tf = Counter(toks)
             index.doc_tf.append(tf)
             index.doc_len.append(len(toks))
             index.phrases.append(normalize_phrase(text))
@@ -158,11 +140,6 @@ class LexicalIndex:
                 index.df[term] += 1
                 index.postings[term].append(i)
         for term in index.df:
-            if term.startswith(STEM_PREFIX):
-                if normalizer is not None and normalizer.fuzzy_stems:
-                    for gram in trigrams(term[1:]):
-                        index.stem_trigram_vocab[gram].append(term)
-                continue
             for gram in trigrams(term):
                 index.trigram_vocab[gram].append(term)
         n = len(index.rows)
@@ -185,90 +162,66 @@ class LexicalIndex:
                 scores[doc] += weight * idf * tf * (K1 + 1) / denom
         return scores
 
-    def knows(self, term: str) -> bool:
-        """True if ``term`` (or, with a normalizer, its stem) occurs in the index."""
-        if term in self.df:
-            return True
-        norm = self.normalizer
-        if norm is not None and norm.stem_vocab:
-            stem = norm.stem(term)
-            if not stem:
-                return False
-            return (stem if not norm.keep_raw else STEM_PREFIX + stem) in self.df
-        return False
-
-    @property
-    def vocab(self) -> "IndexVocab":
-        return IndexVocab([self])
-
-    def expand_fuzzy(self, term: str, *, stems: bool = False) -> Dict[str, float]:
-        """Vocabulary terms similar to ``term`` with trigram Jaccard weights.
-
-        ``stems=True`` expands a bare stem over the ``~stem`` vocabulary.
-        """
-        key = STEM_PREFIX + term if stems else term
-        if key in self.df and len(term) <= 3:
-            return {key: 1.0}
+    def expand_fuzzy(self, term: str) -> Dict[str, float]:
+        """Vocabulary terms similar to ``term`` with trigram Jaccard weights."""
+        if term in self.df and len(term) <= 3:
+            return {term: 1.0}
         grams = trigrams(term)
         overlap: Counter = Counter()
-        table = self.stem_trigram_vocab if stems else self.trigram_vocab
         for gram in grams:
-            for cand in table.get(gram, ()):
+            for cand in self.trigram_vocab.get(gram, ()):
                 overlap[cand] += 1
         scored = []
         for cand, inter in overlap.items():
-            bare = cand[1:] if stems else cand
-            union = len(grams) + len(trigrams(bare)) - inter
+            union = len(grams) + len(trigrams(cand)) - inter
             sim = inter / union if union else 0.0
             if sim < FUZZY_MIN_SIM and len(term) >= 4:
                 # trigrams miss transpositions in short words; fall back to edits
-                sim = max(sim, edit_similarity(term, bare) - 0.2)
+                sim = max(sim, edit_similarity(term, cand) - 0.2)
             if sim >= FUZZY_MIN_SIM:
                 scored.append((sim, cand))
         scored.sort(key=lambda x: (-x[0], x[1]))
         out = {cand: sim for sim, cand in scored[:FUZZY_MAX_EXPANSIONS]}
-        if key in self.df:
-            out[key] = 1.0
+        if term in self.df:
+            out[term] = 1.0
         return out
+
+    def bound(self, weighted_terms: Dict[str, float]) -> float:
+        """Highest score any document could get for ``weighted_terms`` (tf → ∞)."""
+        return sum(w * self.idf(t) * (K1 + 1) for t, w in weighted_terms.items())
 
     def search(
         self, query: str, mode: str, limit: int
     ) -> List[Tuple[List[Any], float]]:
+        return self.search_scored(query, mode, limit)[0]
+
+    def search_scored(
+        self, query: str, mode: str, limit: int
+    ) -> Tuple[List[Tuple[List[Any], float]], float]:
+        """``search`` plus the confidence of the list: best score / its upper bound.
+
+        1.0 means the best document holds every query term at saturated tf; a
+        low value means only weak or partial evidence (generic words, one term
+        of many). ``exact`` has no bound and reports 1.0.
+        """
         terms = tokenize(query)
-        norm = self.normalizer
-        if norm is not None and not norm.keep_raw:
-            terms = norm.replace(terms)
-            norm = None
+        bound = 0.0
         if mode == "bm25":
             weighted = {t: float(c) for t, c in Counter(terms).items()}
-            if norm is not None:
-                for t, c in Counter(norm.terms(terms)).items():
-                    weighted[t] = weighted.get(t, 0.0) + norm.stem_weight * c
             scores = self._bm25(weighted)
+            bound = self.bound(weighted)
         elif mode == "fuzzy":
             weighted: Dict[str, float] = defaultdict(float)
             for term, count in Counter(terms).items():
                 for cand, sim in self.expand_fuzzy(term).items():
                     weighted[cand] = max(weighted[cand], sim * count)
-            if norm is not None:
-                for term, count in Counter(terms).items():
-                    stem = norm.stem(term)
-                    if not stem:
-                        continue
-                    w = norm.stem_weight * count
-                    if norm.fuzzy_stems:
-                        for cand, sim in self.expand_fuzzy(stem, stems=True).items():
-                            weighted[cand] = max(weighted[cand], sim * w)
-                    else:
-                        weighted[STEM_PREFIX + stem] = max(
-                            weighted[STEM_PREFIX + stem], w
-                        )
             scores = self._bm25(weighted)
+            bound = self.bound(weighted)
         elif mode == "exact":
             phrases = [normalize_phrase(p) for p in _QUOTED.findall(query)]
             phrases = [p for p in phrases if p] or [normalize_phrase(query)]
             if not phrases[0]:
-                return []
+                return [], 0.0
             base = self._bm25({t: 1.0 for t in terms})
             scores = {}
             for doc, hay in enumerate(self.phrases):
@@ -278,32 +231,53 @@ class LexicalIndex:
         else:
             raise ValueError(f"Not a lexical mode: {mode}")
         ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
-        return [(self.rows[doc], score) for doc, score in ranked if score > 0]
+        out = [(self.rows[doc], score) for doc, score in ranked if score > 0]
+        if mode == "exact":
+            confidence = 1.0 if out else 0.0
+        else:
+            confidence = (out[0][1] / bound) if out and bound > 0 else 0.0
+        return out, confidence
 
 
-class IndexVocab:
-    """Membership test over the vocabularies of several lexical indexes."""
+class IndexStats:
+    """Corpus statistics over the lexical indexes of one search (union view)."""
 
     def __init__(self, indexes: Sequence[LexicalIndex]):
-        self._indexes = list(indexes)
+        self.indexes = list(indexes)
+
+    @property
+    def n_docs(self) -> int:
+        return sum(len(i.rows) for i in self.indexes)
+
+    def df(self, term: str) -> int:
+        return sum(i.df.get(term, 0) for i in self.indexes)
 
     def __contains__(self, term: object) -> bool:
-        return isinstance(term, str) and any(i.knows(term) for i in self._indexes)
+        return isinstance(term, str) and any(term in i.df for i in self.indexes)
+
+    def query_terms(
+        self, query: Optional[str], *, max_df_ratio: float, min_docs: int
+    ) -> List[str]:
+        """Query tokens without the over-common ones (language-agnostic stopwords).
+
+        A token is dropped when it occurs in more than ``max_df_ratio`` of the
+        owner's documents. Nothing is dropped for corpora below ``min_docs``
+        (statistics are too noisy) or when every token would be dropped.
+        """
+        terms = tokenize(query)
+        n = self.n_docs
+        if max_df_ratio >= 1.0 or n < min_docs or not terms:
+            return terms
+        kept = [t for t in terms if self.df(t) <= max_df_ratio * n]
+        return kept or terms
 
 
 _INDEX_LOCK = threading.Lock()
 _MAX_INDEXES = 32
 
 
-def cached_index(
-    db: Any,
-    key: Tuple,
-    loader,
-    normalizer: Optional[TermNormalizer] = None,
-) -> LexicalIndex:
+def cached_index(db: Any, key: Tuple, loader) -> LexicalIndex:
     """Index for ``key`` (owner, type, filters), rebuilt after any write."""
-    if normalizer is not None:
-        key = (*key, normalizer.kind, normalizer.fuzzy_stems, normalizer.stem_vocab)
     generation = getattr(db.cache, "generation", None)
     with _INDEX_LOCK:
         store: dict = getattr(db, "_lexical_indexes", None)
@@ -313,7 +287,7 @@ def cached_index(
         hit = store.get(key)
         if hit is not None and generation is not None and hit[0] == generation:
             return hit[1]
-    index = LexicalIndex.build(loader(), normalizer)
+    index = LexicalIndex.build(loader())
     with _INDEX_LOCK:
         if len(store) >= _MAX_INDEXES:
             store.pop(next(iter(store)))

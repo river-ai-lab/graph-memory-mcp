@@ -2,7 +2,7 @@
 
 import logging
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from graph_memory_mcp.config import MCPServerConfig
 from graph_memory_mcp.graph_memory.cache import hash_query
@@ -13,13 +13,11 @@ from graph_memory_mcp.graph_memory.hybrid_search import (
     SearchPlan,
     exact_query,
     fused_order,
-    lexical_query,
     plan_auto,
-    wants_recency,
 )
 from graph_memory_mcp.graph_memory.lexical_search import (
     LEXICAL_MODES,
-    IndexVocab,
+    IndexStats,
     LexicalIndex,
     cached_index,
     normalize_hybrid_modes,
@@ -35,10 +33,6 @@ from graph_memory_mcp.graph_memory.reranker import (
     normalize_rerank_strategy,
 )
 from graph_memory_mcp.graph_memory.search_rank import rerank_results
-from graph_memory_mcp.graph_memory.text_normalize import (
-    TermNormalizer,
-    make_normalizer,
-)
 from graph_memory_mcp.graph_memory.utils import (
     ensure_text,
     error_response,
@@ -289,7 +283,6 @@ def _lexical_indexes(
     status: Optional[str],
     metadata_filter: Optional[Dict],
     include_ttl: bool,
-    normalizer: Optional[TermNormalizer] = None,
 ) -> List[LexicalIndex]:
     """Cached lexical index per node type over the owner's filtered rows."""
     out: List[LexicalIndex] = []
@@ -313,21 +306,25 @@ def _lexical_indexes(
                 include_ttl=include_ttl,
             )
 
-        out.append(cached_index(db, key, _load, normalizer))
+        out.append(cached_index(db, key, _load))
     return out
 
 
-class _Vocab:
-    """Membership test over the owner's lexical vocabularies (built on first use)."""
+class _LazyStats:
+    """``IndexStats`` over the owner's lexical indexes, built on first use."""
 
     def __init__(self, load_indexes):
         self._load = load_indexes
-        self._vocab: Optional[IndexVocab] = None
+        self._stats: Optional[IndexStats] = None
+
+    @property
+    def stats(self) -> IndexStats:
+        if self._stats is None:
+            self._stats = IndexStats(self._load())
+        return self._stats
 
     def __contains__(self, term: object) -> bool:
-        if self._vocab is None:
-            self._vocab = IndexVocab(self._load())
-        return term in self._vocab
+        return term in self.stats
 
 
 def _lexical_results(
@@ -336,19 +333,25 @@ def _lexical_results(
     query: str,
     mode: str,
     candidate_limit: int,
-) -> List[Dict]:
-    """exact / fuzzy / bm25 over prebuilt indexes (see lexical_search)."""
+) -> Tuple[List[Dict], float]:
+    """exact / fuzzy / bm25 over prebuilt indexes (see lexical_search).
+
+    Also returns the confidence of the list (best index; see ``search_scored``).
+    """
     assert mode in LEXICAL_MODES
     results: List[Dict] = []
+    confidence = 0.0
     for index in indexes:
-        for row, score in index.search(query, mode, candidate_limit):
+        hits, conf = index.search_scored(query, mode, candidate_limit)
+        confidence = max(confidence, conf)
+        for row, score in hits:
             item = _rows_to_search_results([row])[0]
             item.pop("similarity", None)
             item["score"] = round(float(score), 6)
             item["match"] = mode
             results.append(item)
     results.sort(key=lambda r: (-r["score"], r["node_id"]))
-    return results[:candidate_limit]
+    return results[:candidate_limit], confidence
 
 
 def _fuse(
@@ -396,7 +399,6 @@ def _fusion_weights(config: MCPServerConfig) -> FusionWeights:
         fuzzy=config.search_fusion_fuzzy_weight,
         exact=config.search_fusion_exact_weight,
         identifier_bm25=config.search_fusion_identifier_bm25_weight,
-        cyrillic_scale=config.search_fusion_cyrillic_scale,
     )
 
 
@@ -420,8 +422,13 @@ def search(
     hybrid_modes: Optional[List[str]] = None,
     rerank: Optional[bool] = None,
     rerank_strategy: Optional[str] = None,
+    prefer_recent: bool = False,
 ) -> Dict:
-    """Search nodes. search_mode: auto (default) | embedding | exact | fuzzy | bm25 | hybrid."""
+    """Search nodes. search_mode: auto (default) | embedding | exact | fuzzy | bm25 | hybrid.
+
+    ``prefer_recent`` applies SEARCH_RECENCY_INTENT_WEIGHT to the embedding rank
+    (for "latest / current" questions, which the caller recognizes in any language).
+    """
     owner_id = normalize_owner_id(owner_id)
     try:
         resolved_search_type = normalize_search_type(
@@ -474,6 +481,7 @@ def search(
         rerank_strategy=resolved_strategy,
         rerank_rrf_k=config.search_rerank_rrf_k if use_reranker else None,
         rerank_gate_margin=gate_margin,
+        prefer_recent=bool(prefer_recent),
     )
 
     def _decorate(payload: Dict) -> Dict:
@@ -517,19 +525,12 @@ def search(
     candidate_limit = min(config.max_search_limit, max(limit * 5, limit))
     if use_reranker:
         candidate_limit = max(candidate_limit, min(config.search_rerank_top_k, 1000))
-    drop_stop = config.search_bm25_stopwords
     recency_weight = (
         config.search_recency_intent_weight
-        if wants_recency(query)
+        if prefer_recent
         else config.search_recency_weight
     )
 
-    normalizer = make_normalizer(
-        config.search_lexical_normalizer
-        if mode in LEXICAL_MODES
-        else config.search_fusion_normalizer,
-        fuzzy_stems=config.search_lexical_fuzzy_stems,
-    )
     indexes: Optional[List[LexicalIndex]] = None
 
     def _indexes() -> List[LexicalIndex]:
@@ -539,7 +540,6 @@ def search(
                 db,
                 owner_id=owner_id,
                 node_types=node_types,
-                normalizer=normalizer,
                 **filters,
             )
         return indexes
@@ -558,6 +558,17 @@ def search(
             **filters,
         )
 
+    lazy_stats = _LazyStats(_indexes)
+
+    def _lexical_query() -> str:
+        return " ".join(
+            lazy_stats.stats.query_terms(
+                query,
+                max_df_ratio=config.search_query_term_max_df,
+                min_docs=config.search_query_term_min_docs,
+            )
+        )
+
     per_mode: Dict[str, List[Dict]] = {}
     weights = _fusion_weights(config)
     plan: Optional[SearchPlan] = None
@@ -567,7 +578,7 @@ def search(
         if embedded is None:
             return _no_vector()
         per_mode["embedding"] = embedded
-        plan = plan_auto(query, _Vocab(_indexes), weights, drop_stopwords=drop_stop)
+        plan = plan_auto(query, lazy_stats, weights)
         modes = plan.modes
         mode_weights = plan.weights
     elif mode == "hybrid":
@@ -594,18 +605,26 @@ def search(
             if one == "exact":
                 lex_q = exact_query(query) if fusing else query
             else:
-                lex_q = lexical_query(query, drop_stopwords=drop_stop)
-            ranked = _lexical_results(
+                lex_q = _lexical_query()
+            ranked, confidence = _lexical_results(
                 _indexes(), query=lex_q, mode=one, candidate_limit=lexical_limit
             )
+            if (
+                plan is not None
+                and plan.kind != "identifier"
+                and confidence < config.search_lexical_min_confidence
+            ):
+                # Weak lexical evidence: leave the list out of the fusion.
+                mode_weights = {m: w for m, w in mode_weights.items() if m != one}
+                continue
         per_mode[one] = ranked
 
-    if fusing:
+    if len(per_mode) > 1:
         results = _fuse(
             per_mode, mode_weights, candidate_limit, k=config.search_fusion_rrf_k
         )
     else:
-        results = per_mode[modes[0]]
+        results = next(iter(per_mode.values()))
 
     if use_reranker and results:
         from graph_memory_mcp.graph_memory.reranker import rerank as ce_rerank

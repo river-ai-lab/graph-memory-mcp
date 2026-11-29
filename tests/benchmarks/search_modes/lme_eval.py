@@ -43,7 +43,6 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 from evalkit import (  # noqa: E402
     Corpus,
-    Settings,
     add_variant_args,
     apply_rerank,
     hit_at,
@@ -51,11 +50,10 @@ from evalkit import (  # noqa: E402
     mrr,
     ndcg_at,
     run_system,
+    settings_from,
     systems_from,
     table,
 )
-
-from graph_memory_mcp.graph_memory.hybrid_search import FusionWeights  # noqa: E402
 
 CACHE = Path.home() / ".cache" / "graph-memory-bench"
 _DATE = re.compile(r"(\d+)/(\d+)/(\d+)\D+(\d+):(\d+)")
@@ -134,7 +132,7 @@ def main() -> None:
         np.save(df, D.astype(np.float16))
     assert len(D) == len(turns)
 
-    s = Settings(weights=FusionWeights(cyrillic_scale=a.cyrillic_scale))
+    s = settings_from(a)
     rerank_on = [x for x in a.rerank_on.split(",") if x] if a.reranker else []
     systems = base_systems + [f"{x}+rerank" for x in rerank_on]
     metrics = ("NDCG@10", "R@1", "R@5", "MRR")
