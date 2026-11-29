@@ -1,31 +1,89 @@
 # Search modes benchmark
 
-## Search v2: `auto` routing, weighted fusion, recency as tie-break (current defaults)
+## Search v2: language-agnostic `auto` routing and weighted fusion (current defaults)
 
+The algorithm is described step by step in [docs/search.md](../../../docs/search.md).
 Offline harness, no graph DB and no chat LLM: `evalkit.py` mirrors the
-`search` handler on in-memory vectors (same lexical index, stopwords, routing,
-weighted RRF, recency rule and reranker strategies). Systems:
+`search` handler on in-memory vectors (same lexical index, query-term cutoff,
+routing, confidence gate, weighted RRF, recency rule and reranker strategies).
+Systems:
 
 - `embedding@old` / `hybrid@old`: previous defaults (global recency weight 0.10,
-  equal-weight RRF, no stopwords, uncapped lexical lists).
+  equal-weight RRF, no query-term cutoff, uncapped lexical lists).
 - `embedding`: vector path with the new recency rule (weight 0, tie-break;
-  0.10 only for "latest / current / now" queries).
-- `hybrid`: embedding + BM25, BM25 weight 0.3, stopwords dropped, lexical list cap 30.
-- `auto` (new default): per-query route — identifier/quoted → embedding + exact
-  + BM25 (weights 1/1/1); a content word not in the owner's vocabulary →
-  embedding + fuzzy (1/0.3); otherwise embedding + BM25 (1/0.3).
+  0.10 only with `prefer_recent`).
+- `hybrid`: embedding + BM25, BM25 weight 0.3, over-common query terms dropped
+  (document-frequency cutoff), lexical list cap 30; no routing, no gate.
+- `auto` (default): per-query route (identifier / typo / natural, see docs/search.md)
+  with the confidence gate for the typo and natural routes.
 
 Embedder `intfloat/multilingual-e5-base` with `query: ` / `passage: ` prefixes.
 CIs are paired bootstrap 95% (5 000 resamples); `*` = interval excludes 0.
+`compare_runs.py old.json new.json --system auto` compares two `--out` runs
+query by query.
 
-Defaults chosen: `SEARCH_MODE=auto`, `SEARCH_FUSION_BM25_WEIGHT=0.3`,
+Defaults: `SEARCH_MODE=auto`, `SEARCH_FUSION_BM25_WEIGHT=0.3`,
 `SEARCH_FUSION_FUZZY_WEIGHT=0.3`, `SEARCH_FUSION_EXACT_WEIGHT=1`,
 `SEARCH_FUSION_IDENTIFIER_BM25_WEIGHT=1`, `SEARCH_FUSION_LEXICAL_CANDIDATES=30`,
-`SEARCH_FUSION_RRF_K=60`, `SEARCH_BM25_STOPWORDS=true`, `SEARCH_RECENCY_WEIGHT=0`,
-`SEARCH_RECENCY_INTENT_WEIGHT=0.10`, `SEARCH_RERANKER=false`,
-`SEARCH_RERANK_STRATEGY=rrf`. Weights were tuned on the LongMemEval mini set
-and the S1/Russian probes; the LongMemEval held-out set below was run once
-after the defaults were fixed.
+`SEARCH_FUSION_RRF_K=60`, `SEARCH_QUERY_TERM_MAX_DF=0.3`,
+`SEARCH_QUERY_TERM_MIN_DOCS=50`, `SEARCH_LEXICAL_MIN_CONFIDENCE=0.5`,
+`SEARCH_RECENCY_WEIGHT=0`, `SEARCH_RECENCY_INTENT_WEIGHT=0.10`,
+`SEARCH_RERANKER=false`, `SEARCH_RERANK_STRATEGY=rrf`.
+
+### What changed vs the earlier revision (Russian/English morphology, stop-word lists, Cyrillic scale)
+
+Stemming (Snowball, pymorphy3), the English/Russian stop-word lists, the
+Cyrillic weight scale and the English/Russian "latest / current" regex were
+removed so that search has no per-language code. Replacements and their effect
+on `auto` (paired, same queries, earlier revision = commit 90414e6):
+
+| set | earlier revision | now | Δ now − earlier (95% CI) |
+|---|---|---|---|
+| LongMemEval held-out (90 q) NDCG@10 | 0.964 | 0.970 | +0.006 [−0.011, +0.026] |
+| LongMemEval tune (60 q) NDCG@10 | 0.964 | 0.936 | −0.027 [−0.064, +0.002] |
+| S1, noise 0 / 1k, all groups | 0.988 / 1.0 | same | 0 |
+| S1 10k, S1 (40) MRR | 0.988 | 0.949 | −0.038 [−0.093, 0.000] |
+| S1 10k, agent (8) | 0.906 | 0.917 | +0.010 [0.000, +0.031] |
+| S1 typo / ident (all noise) | 1.000 | 1.000 | 0 |
+| Russian 132 MRR, recency flag passed | 0.890 | 0.886 | −0.004 [−0.011, 0.000] |
+| Russian 132 MRR, no recency flag | 0.890 | 0.871 | −0.019 [−0.038, −0.004]* |
+| Russian `ru_recency` (6), no recency flag | 1.000 | 0.667 | −0.333 [−0.500, −0.167]* |
+
+* No significant loss anywhere once the caller passes the recency flag
+  (`--recency-oracle` in `ru_eval.py` = `prefer_recent=true` for the 6 recency
+  queries). Without the flag, "latest / current" Russian questions lose their
+  boost: that is the cost of dropping the word regex.
+* LongMemEval `embedding` itself rose from 0.953 to 0.970 on the held-out set
+  because the old English regex gave a recency boost to questions where it
+  hurt; `auto` and `embedding` are now equal (0.970).
+* Query-term cutoff (`SEARCH_QUERY_TERM_MAX_DF`) grid on `auto`
+  (0.05 / 0.1 / 0.2 / 0.3 / 0.5 / off): every difference vs 0.3 is inside the noise
+  (LongMemEval held-out −0.001…+0.007, tune −0.006…+0.021, Russian −0.000…+0.007; S1
+  agent at 10k −0.010 for ≤ 0.2). The statistical cutoff replaces the stop-word lists
+  with no measurable loss; 0.3 was kept.
+* Replacing the Cyrillic scale. The scale existed because fusing a BM25 list
+  (rank-only RRF) pulled wrong documents up for pure-Russian questions (inflected
+  words match only partly). Without it Russian `auto` falls to 0.847 (vs 0.886
+  embedding-only): −0.042 [−0.073, −0.017]* vs the earlier revision, mostly
+  `ru_syn` and `ru_para`. Language-neutral gates tried (Russian-all MRR with the
+  recency flag; LongMemEval tune / S1 10k MRR are for `auto`, vs no gate 0.847 /
+  0.957 / 0.988):
+
+  | gate on the bm25/fuzzy list | Russian all | LME tune | S1 10k |
+  |---|---|---|---|
+  | none | 0.847 | 0.957 | 0.988 |
+  | drop if confidence < 0.2 / 0.3 | 0.878 / 0.879 | – / 0.934 | – / 0.954 |
+  | **drop if confidence < 0.5 (chosen)** | **0.886** | 0.936 | 0.949 |
+  | drop if confidence < 0.6 | 0.886 | 0.936 | 0.949 |
+  | scale weight by confidence / 0.5 (soft) | 0.867 | – | – |
+  | keep only if the top hit matches a rare query term | no effect | −0.006…−0.024 | no effect |
+
+  `confidence` = best BM25 score / its upper bound (see docs/search.md section 4).
+  The 0.5 gate restores Russian to the embedding level without looking at the
+  script, and held-out LongMemEval does not lose (0.970), but it also gives up the small
+  keyword gain on natural queries (LongMemEval tune −0.021 vs no gate, S1 10k
+  −0.038, both CIs include 0). No simple language-neutral rule beat the gate; the
+  gate is configurable (`SEARCH_LEXICAL_MIN_CONFIDENCE=0` disables it).
 
 ### LongMemEval-S retrieval (session-level, no LLM)
 
@@ -47,20 +105,22 @@ questions are excluded. Encoding 44k turns on CPU takes ~25 min; vectors are cac
 
 Held-out, 90 questions (15 per type), 44 474 turns; auto routes 66 natural / 23 typo / 1 identifier:
 
-| system | NDCG@10 | R@1 | R@5 | MRR | ΔNDCG@10 vs embedding@old | Δ vs embedding |
-|---|---|---|---|---|---|---|
-| embedding@old | 0.899 | 0.844 | 0.989 | 0.908 | — | |
-| embedding | 0.953 | 0.933 | 0.989 | 0.963 | +0.054 [+0.030, +0.081]* | — |
-| hybrid@old | 0.947 | 0.933 | 0.989 | 0.957 | +0.048 [+0.014, +0.082]* | −0.006 [−0.032, +0.017] |
-| hybrid | 0.959 | 0.933 | 1.000 | 0.961 | +0.060 [+0.033, +0.089]* | +0.006 [−0.007, +0.021] |
-| **auto** | **0.964** | **0.944** | **1.000** | **0.969** | +0.065 [+0.040, +0.095]* | +0.012 [+0.002, +0.024]* |
+| system | NDCG@10 | R@1 | R@5 | MRR | ΔNDCG@10 vs embedding@old |
+|---|---|---|---|---|---|
+| embedding@old | 0.899 | 0.844 | 0.989 | 0.908 | — |
+| embedding | 0.970 | 0.967 | 1.000 | 0.983 | +0.071 [+0.043, +0.103]* |
+| hybrid@old | 0.947 | 0.933 | 0.989 | 0.957 | +0.048 [+0.014, +0.082]* |
+| hybrid | 0.967 | 0.956 | 1.000 | 0.975 | +0.068 [+0.035, +0.104]* |
+| **auto** | **0.970** | **0.967** | **1.000** | **0.983** | +0.071 [+0.043, +0.103]* |
 
-Tune set, 60 questions: embedding@old 0.885, embedding 0.925, hybrid@old 0.934,
-hybrid 0.968, auto 0.964 (auto vs embedding@old +0.079 [+0.036, +0.127]*).
+Tune set, 60 questions: embedding@old 0.885, embedding 0.936, hybrid@old 0.934,
+hybrid 0.958, auto 0.936.
 
 Most of the gain over `embedding@old` comes from dropping the global recency
-boost (LongMemEval haystacks put distractor sessions on later dates); BM25/fuzzy
-fusion adds a further small but significant gain on top.
+boost (LongMemEval haystacks put distractor sessions on later dates). In the
+final configuration `auto` follows the embedding ranking on these natural-language
+questions (the keyword list is gated out); plain `hybrid` is marginally better on
+the tune set (+0.022 vs embedding, CI includes 0) and equal on held-out.
 
 ### Scenario 1 regression (`s1_eval.py`, MRR)
 
@@ -70,112 +130,41 @@ fusion adds a further small but significant gain on top.
 | 0 | typo (16) | 1.000 | 0.688 | 0.927 | 1.000 |
 | 0 | ident (12) / agent (8) | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 |
 | 1k | S1 / typo | 0.988 / 1.000 | 0.983 / 0.906 | 0.988 / 1.000 | 0.988 / 1.000 |
-| 10k | S1 | 0.949 | 0.988 | 0.988 | 0.988 (+0.038 [0, +0.093]) |
-| 10k | agent (8) | 0.891 | 0.938 | 0.917 | 0.906 |
+| 10k | S1 (40) | 0.949 | 0.988 | 0.988 | 0.949 |
+| 10k | typo (16) / ident (12) | 1.000 / 1.000 | 0.969 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 |
+| 10k | agent (8) | 0.891 | 0.938 | 0.917 | 0.917 |
 
-`auto` never loses to the old default here; ident/typo stay at 1.0.
+`auto` never loses to `embedding@old`; ident/typo stay at 1.0. At 10k noise the
+keyword list would lift S1 from 0.949 to 0.988 (`hybrid`, CI includes 0), which the
+gate gives up.
 
-### Russian / cross-lingual probe (`ru_eval.py`, MRR) and word forms
+### Russian / cross-lingual probe (`ru_eval.py`, MRR)
 
-132 queries over 1 000+ facts: 30 handwritten facts (Russian, 4 English, recency
-pairs) and 600 templated distractors, plus 36 gold facts that each have a
+132 queries over 738 facts: 30 handwritten facts (Russian, 4 English, recency
+pairs) and templated distractors, plus 36 gold facts that each have a
 same-topic sibling fact (`ru_para_data.py`): `ru_morph` (36 queries, other word
 forms), `ru_syn` (36, synonyms), `ru_rare` (12, invented rare names in another
 case), `ru_latin` (6, Russian question around a Latin tool name), and the
 earlier `ru_para` (16), `ru_typo` (6), `ru_ident` (6), `ru_recency` (6),
-`cross` (8). multilingual-e5-base, final defaults.
+`cross` (8). multilingual-e5-base, final defaults, recency flag passed for `ru_recency`.
 
-| group | n | embedding@old | embedding | hybrid | **auto (default)** | auto, Cyrillic scale 1 |
-|---|---|---|---|---|---|---|
-| all | 132 | 0.645 | 0.886 | 0.843 | **0.890** (+0.004 [0.000, +0.011] vs embedding) | 0.841 (−0.045 [−0.077, −0.017]*) |
-| ru_morph | 36 | 0.762 | 0.976 | 0.902 | 0.976 | 0.950 |
-| ru_syn | 36 | 0.479 | 0.836 | 0.787 | 0.836 | 0.716 |
-| ru_para | 16 | 0.537 | 0.804 | 0.738 | 0.804 | 0.728 |
-| ru_rare | 12 | 0.771 | 1.000 | 0.944 | 1.000 | 1.000 |
-| ru_latin | 6 | 0.625 | 0.917 | 1.000 | 1.000 | 1.000 |
-| ru_typo / ru_ident / ru_recency | 6 each | 0.778 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 |
-| cross (RU↔EN) | 8 | 0.278 | 0.419 | 0.419 | 0.419 | 0.419 |
+| group | n | embedding@old | embedding | hybrid | **auto (default)** |
+|---|---|---|---|---|---|
+| all | 132 | 0.645 | 0.886 | 0.844 | **0.886** |
+| ru_morph | 36 | 0.762 | 0.976 | 0.933 | 0.976 |
+| ru_syn | 36 | 0.479 | 0.836 | 0.769 | 0.836 |
+| ru_para | 16 | 0.537 | 0.804 | 0.707 | 0.804 |
+| ru_rare | 12 | 0.771 | 1.000 | 0.958 | 1.000 |
+| ru_latin | 6 | 0.625 | 0.917 | 1.000 | 0.917 |
+| ru_typo / ru_ident / ru_recency | 6 each | 0.778 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 |
+| cross (RU↔EN) | 8 | 0.278 | 0.419 | 0.419 | 0.419 |
 
-### Word forms: stemming and lemmatization for keyword search
-
-Every word is indexed raw and as a `~stem` term (queries likewise), so an
-exact form still outranks a stem-only match. Variants (`evalkit.VARIANTS`):
-`snowball` (Snowball ru+en via PyStemmer), `lemma+en` (pymorphy3 lemma for
-Cyrillic words, Snowball English for Latin), `lemma` (Cyrillic only),
-`.fz` (fuzzy also expands stems), `.only` (replace words by stems, no raw term:
-the classic approach), `.w5` (stem terms at half weight).
-
-**1. The keyword retriever alone gets much better** (Russian set, MRR, paired CI
-vs the raw index):
-
-| retriever | all (132) | ru_morph | ru_rare | ru_syn |
-|---|---|---|---|---|
-| bm25 raw | 0.487 | 0.530 | 0.431 | 0.313 |
-| bm25 + snowball | 0.631 (+0.144 [+0.094, +0.199]*) | 0.779 (+0.249*) | 0.771 (+0.340*) | 0.366 (+0.052*) |
-| bm25 + lemma+en | 0.655 (+0.168 [+0.116, +0.227]*) | 0.819 (+0.289*) | 0.896 (+0.465*) | 0.426 (+0.113*) |
-| bm25 + snowball, replace (`.only`) | 0.626 (+0.139*) | 0.783 | 0.875 | 0.369 |
-| fuzzy raw (trigram) | 0.679 | 0.819 | 0.854 | 0.459 |
-| fuzzy + snowball | 0.690 (+0.012 [−0.001, +0.028]) | 0.838 | 0.917 | 0.462 |
-| fuzzy + snowball + stem expansion (`.fz`) | 0.710 (+0.031 [+0.013, +0.052]*) | 0.861 (+0.042*) | 0.917 | 0.502 (+0.043*) |
-| fuzzy + lemma+en `.fz` | 0.706 (+0.027*) | 0.856 | 0.958 | 0.487 |
-
-English: LongMemEval held-out bm25 0.887 → 0.899 NDCG@10 with Snowball
-(+0.012 [0.000, +0.026]); `fuzzy~snowball.fz` 0.900 → 0.901 (n.s.). S1 bm25/fuzzy
-unchanged at noise 0/10k (MRR 0.875); typo probes unchanged (fuzzy 1.0, bm25 0.387).
-Lemma beats Snowball on bm25 by about +0.02 MRR (CI not computed for that pair)
-and clearly on rare names, but it needs 16 MB of dictionaries, gives odd lemmas for
-unknown words (`деплой` → `деплый`) and is ~800× slower per uncached word (159 µs vs 0.2 µs).
-
-**2. Inside the default `auto` fusion the effect is about zero.** `auto` with
-Snowball or lemma stays within ±0.005 of raw `auto` on every set
-(Russian all 0.890 vs 0.890 at Cyrillic scale 0; at scale 1 `snowball.fz` 0.850
-vs 0.841, +0.009 n.s.; e5-small +0.012 [+0.001, +0.026]* only at scale 1;
-LongMemEval held-out 0.964 → 0.962 [−0.013, +0.006]; tune set 0.964 → 0.959;
-S1 unchanged, agent probe at 10k 0.906 → 0.938 n.s.). The replace-style `.only`
-variant is worse: Russian −0.025 [−0.059, +0.004] / −0.029 [−0.062, −0.002]* (lemma),
-LongMemEval −0.005 [−0.015, +0.005]. Hence the defaults: stemming on for the
-explicit `bm25`/`fuzzy`/`exact` modes (`SEARCH_LEXICAL_NORMALIZER=snowball`), off
-for the lists fused inside `auto`/`hybrid` (`SEARCH_FUSION_NORMALIZER=none`).
-
-**Why the earlier stemming attempt did not help.** That attempt replaced words
-by stems (no raw term) in the fused BM25 list; its scratch code was not kept, so
-I re-ran that variant (`.only`, measured at Cyrillic scale 1 on the earlier
-114-query set): it reproduces the direction (−0.03 on Russian, ≈ −0.005 on
-LongMemEval). Replacing
-words by stems conflates unrelated words and removes the "exact form wins"
-signal, and, more importantly, the keyword list was never failing for recall in
-fusion. Its problem is dilution: RRF scores by rank only, so any keyword hit
-at rank 1 adds the same boost whether it matched a rare name or a common service
-word; with the repeated names/words of the Russian distractors that pushes
-non-gold neighbours above a gold document the embedding already ranked 1-3.
-Morphology repairs the keyword list on its own (table above) but cannot repair
-that, and e5 already handles Russian word forms.
-
-**3. Lower keyword weight for Cyrillic queries.** Sweep on the Russian set
-(MRR, all 132 queries, vs embedding): scale 0: +0.004 [0.000, +0.011]; 0.5:
-−0.023 [−0.050, −0.002]*; 1: −0.045 [−0.077, −0.017]* (e5-small, 126 queries, earlier script
-revision: 0 / −0.018 / −0.020, CIs include 0). Zeroing the weight for every Cyrillic query would also remove
-the gain of keyword search on a rare Latin tool name inside a Russian question
-(`ru_latin` 0.917 → 1.000, n=6), so the scale applies only to Cyrillic queries
-without a Latin word; identifier and mixed-script queries keep the full weights.
-Default `SEARCH_FUSION_CYRILLIC_SCALE=0`: pure Russian questions use embeddings
-only (and skip building the lexical index). English results are unaffected.
-
-**4. Cost.** 10 000 Russian facts, one core: raw index build 154 ms, Snowball 269 ms
-(+75%, +30 MB for the extra terms), lemma+en 253 ms plus ~55 ms to load the
-dictionaries (+60 MB RSS); `.fz` build time is within the run-to-run noise of Snowball (190–270 ms). Search latency per
-query stays at 0.0–0.2 ms for BM25 and 2–4 ms for fuzzy. Dependencies: PyStemmer
-wheel 0.75 MB (core dependency); pymorphy3 + pymorphy3-dicts-ru + dawg2-python
-about 8.5 MB wheels / 16 MB installed (optional `lemma` extra). Because `auto`
-does not stem by default, the default path pays none of this.
-
-**5. e5 prompt prefixes.** The code default stays empty (documented setting).
-A code default would silently change the query side of stores whose passages
-were embedded without a prefix (vectors carry no record of it), and the
-benchmarks show no gain from prefixes: Russian set embedding MRR prefixed/prefixed
-0.884, plain/plain 0.892, query prefixed over plain stored 0.904, query plain
-over prefixed stored 0.875; LongMemEval first 20 questions NDCG@10 0.914 prefixed,
-0.943 plain, 0.925 / 0.924 mixed (n=20, noisy).
+Here `auto` equals `embedding`: the multilingual embedder already handles word
+forms and synonyms, and plain keyword fusion lowers pure-Russian MRR (hybrid −0.042
+vs embedding). The earlier revision tried Snowball and pymorphy3 stemming
+for the keyword lists; inside fused search it changed quality by ±0.005, and it
+helped only standalone `bm25`/`fuzzy` (Russian all 0.487 → 0.63–0.66). Standalone keyword
+modes therefore match exact tokens only now; see docs/search.md section 12.
 
 ### Reranker (optional, off by default)
 
